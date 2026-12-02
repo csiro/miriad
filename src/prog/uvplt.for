@@ -3196,17 +3196,17 @@ c
                         str = ' '
                         ipt = 1
                         call strfr(buffer(xo+ii,kp,lp,jf),
-     *                              '(1pe12.5)', str(ipt:), il)
+     *                              '(1pe14.7)', str(ipt:), il)
                         ipt = ipt + il + 1
                         call strfr(buffer(yo+ii,kp,lp,jf),
-     *                              '(1pe12.5)', str(ipt:), il)
+     *                              '(1pe14.7)', str(ipt:), il)
                         ipt = ipt + il + 1
 
                         if (dorms(1) .or. dorms(2)) then
                           if (dorms(1)) then
                             call strfr(abs(buffer(elo(1)+ii,kp,lp,jf)-
      *                                  buffer(eho(1)+ii,kp,lp,jf))/2.0,
-     *                                  '(1pe12.5)', str(ipt:), il)
+     *                                  '(1pe14.7)', str(ipt:), il)
                             ipt = ipt + il + 1
                           else
                             str(ipt:) = '0.0'
@@ -3215,7 +3215,7 @@ c
                           if (dorms(2)) then
                             call strfr(abs(buffer(elo(2)+ii,kp,lp,jf)-
      *                                  buffer(eho(2)+ii,kp,lp,jf))/2.0,
-     *                                  '(1pe12.5)', str(ipt:), il)
+     *                                  '(1pe14.7)', str(ipt:), il)
                           else
                             str(ipt:) = '0.0'
                           endif

@@ -74,10 +74,17 @@ if (DEBUG)
   add_compile_options($<$<COMPILE_LANGUAGE:Fortran>:-g>)
 endif()
 if (LARGEN)
-  # LARGEN's enlarged COMMON blocks (e.g. MAXBUF) overflow the default
-  # small memory model's 32-bit relocations, so linking needs a wider model.
-  add_compile_options($<$<COMPILE_LANGUAGE:C>:-mcmodel=medium>)
-  add_compile_options($<$<COMPILE_LANGUAGE:Fortran>:-mcmodel=medium>)
+  if (NOT APPLE)
+    # LARGEN's enlarged COMMON blocks (e.g. MAXBUF) overflow the default
+    # small memory model's 32-bit relocations on Linux/ELF, so linking needs a wider model.
+    add_compile_options($<$<COMPILE_LANGUAGE:C>:-mcmodel=medium>)
+    add_compile_options($<$<COMPILE_LANGUAGE:Fortran>:-mcmodel=medium>)
+  else()
+    # On macOS (Mach-O), -mcmodel=medium is unsupported on ARM64 
+    # If larger COMMON blocks ever exceed
+    # 2-4 GB on macOS, shrink __PAGEZERO instead:
+    # add_link_options(-Wl,-pagezero_size,0x10000)
+  endif()
 endif()
 
 # Dependencies
