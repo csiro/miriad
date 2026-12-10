@@ -94,6 +94,15 @@ find_library(READLINE_LIB NAMES readline REQUIRED)
 #find_library(RPFITS_LIB rpfits REQUIRED)
 #find_library(WCS_LIB wcs REQUIRED)
 
+# Optional atasdm library for BIGCAT ASDM loading (asdmlod)
+set(ATASDM_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../bigcat_ingest/atasdm" CACHE PATH "Path to atasdm library")
+if(EXISTS "${ATASDM_DIR}/CMakeLists.txt")
+  message(STATUS "Found atasdm at ${ATASDM_DIR} - enabling asdmlod")
+  add_subdirectory("${ATASDM_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/atasdm" EXCLUDE_FROM_ALL)
+else()
+  message(STATUS "atasdm not found at ${ATASDM_DIR} - skipping asdmlod")
+endif()
+
 # Subdirectories
 add_subdirectory(inc)
 add_subdirectory(inc/prog)
