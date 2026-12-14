@@ -31,7 +31,7 @@ cmake --build build --target install
 ```
 You can change the CMAKE_INSTALL_PREFIX to where you would like to install miriad.
 
-A patched version of PGPLOT is built as part of the Miriad build (as well as RPFITS and WCSLIB) because standard packaged versions are either not available or don't provide what Miriad needs. If the primary PGPLOT tarball URL is unreachable, the build automatically falls back to cloning `git@github.com:astroumd/pgplot.git` (or its HTTPS mirror). If `bigcat_ingest/atasdm` is present alongside `miriad` (or via `-DATASDM_DIR=<path>`), `asdmlod` is also built (requiring `libxml2`).
+A patched version of PGPLOT is built as part of the Miriad build (as well as RPFITS and WCSLIB) because standard packaged versions are either not available or don't provide what Miriad needs. If the primary PGPLOT tarball URL is unreachable, the build automatically falls back to cloning `git@github.com:astroumd/pgplot.git` (or its HTTPS mirror). `asdmlod` is also built (requiring `libxml2`), using the bundled read-only `atasdm` subset by default; if you pass `-DATASDM_DIR=<path>` when configuring CMake, that external `atasdm` directory will be used instead.
 
 ## Optional: Enable Large N mode
 To build with increased buffer sizes and internal limits, used for processing datasets from arrays with more than 64 antennas, pass the LARGEN=ON option to CMake:
