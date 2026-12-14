@@ -563,8 +563,8 @@ int main(int argc, char *argv[]) {
       for (WeatherTable *w = ds->asdm.weather_table_head; w != NULL; w = w->next) {
         if (integ.mid_time >= w->timeInterval.start &&
             integ.mid_time <= w->timeInterval.start + (ArrayTime)w->timeInterval.duration) {
-          float airtemp = (float)w->temperature;
-          float pressmb = (float)w->pressure;
+          float airtemp = (float)(w->temperature - 273.15);
+          float pressmb = (float)(w->pressure / 100.0);
           float relhumid = (float)w->relHumidity;
           float wind = (float)w->windSpeed;
           float winddir = (float)w->windDirection;
@@ -577,12 +577,11 @@ int main(int argc, char *argv[]) {
         }
       }
 
-      /* SysCal Tsys if available and not disabled */
-      if (!notsys && ds->asdm.syscal_table_head != NULL) {
+      /* SysCal Tsys if available and not disabled; otherwise fall back to nominal 30 K */
+      if (!notsys) {
         float tsys_arr[MAX_ANT * MAXWIN];
         float xtsys_arr[MAX_ANT * MAXWIN];
         float ytsys_arr[MAX_ANT * MAXWIN];
-        bool any_tsys = false;
         for (int w = 0; w < nspect; w++) {
           for (int a = 0; a < cd_nant; a++) {
             float tx = 30.0f, ty = 30.0f;
@@ -590,7 +589,6 @@ int main(int argc, char *argv[]) {
               if (sc->antennaId.id == cd->antennaId[a].id && sc->tsysFlag && sc->tsysSpectrum) {
                 tx = (float)sc->tsysSpectrum[0][0];
                 ty = (sc->numReceptor > 1) ? (float)sc->tsysSpectrum[1][0] : tx;
-                any_tsys = true;
                 break;
               }
             }
@@ -599,11 +597,9 @@ int main(int argc, char *argv[]) {
             tsys_arr[w * cd_nant + a] = sqrtf(fmaxf(tx * ty, 0.0f));
           }
         }
-        if (any_tsys) {
-          uvputvrr_c(tno, "xtsys", xtsys_arr, nspect * cd_nant);
-          uvputvrr_c(tno, "ytsys", ytsys_arr, nspect * cd_nant);
-          uvputvrr_c(tno, "systemp", tsys_arr, nspect * cd_nant);
-        }
+        uvputvrr_c(tno, "xtsys", xtsys_arr, nspect * cd_nant);
+        uvputvrr_c(tno, "ytsys", ytsys_arr, nspect * cd_nant);
+        uvputvrr_c(tno, "systemp", tsys_arr, nspect * cd_nant);
       }
 
       /* Cross-correlations: loop i1 = 0..cd_nant-1, i2 = i1+1..cd_nant-1 */
@@ -612,9 +608,10 @@ int main(int argc, char *argv[]) {
       double sdec = sin(obsdec), cdec = cos(obsdec);
       double ns_per_m = 1e9 / C_M_S;
 
-      int bl = 0;
       for (int i1 = 0; i1 < cd_nant; i1++) {
-        for (int i2 = i1 + 1; i2 < cd_nant; i2++, bl++) {
+        for (int i2 = i1 + 1; i2 < cd_nant; i2++) {
+          /* ALMA BDF / atasdm baseline_index() uses (i2 * (i2 - 1)) / 2 + i1 */
+          int bl = (i2 * (i2 - 1)) / 2 + i1;
           int a1 = cd_ant_idx[i1];
           int a2 = cd_ant_idx[i2];
           double bx = ant_xyz[a1][0] - ant_xyz[a2][0];
