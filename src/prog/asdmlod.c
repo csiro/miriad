@@ -25,6 +25,8 @@
 //          notsys    Do not attach SysCal / SysPower system temperatures.
 //          nozoom    Discard zoom spectral windows (load continuum only).
 //          nomerge   Do not merge contiguous continuum subbands into single IFs.
+//          bary      Use the barycentre as the velocity rest frame. The
+//                    default is to use the LSR frame.
 //--
 /************************************************************************/
 
@@ -52,6 +54,83 @@
 #define MAX_ANT 64
 #define MAX_POL 4
 #define MAX_INPUTS 256
+
+static void sph2lmn(double ra, double dec, double lmn[3]) {
+  lmn[0] = cos(ra) * cos(dec);
+  lmn[1] = sin(ra) * cos(dec);
+  lmn[2] = sin(dec);
+}
+
+static void vsite_vel(double phi, double st, double vel[3]) {
+  const double espeed = 0.4655;
+  vel[0] = -espeed * cos(phi) * sin(st);
+  vel[1] =  espeed * cos(phi) * cos(st);
+  vel[2] =  0.0;
+}
+
+static void vearth_vel(double jday, double vel[3]) {
+  const double twopi = 6.28318530718;
+  const double speed = 1.9913e-7;
+  const double semb = 8.31e-11;
+  const double aukm = 149.597870e6;
+  const double j1901 = 2415385.5;
+
+  int quad = (int)(jday - j1901) / 1461;
+  int iy = (int)(jday - j1901 - 1461 * quad) / 365;
+  double day = jday - j1901 - 1461 * quad - 365 * iy + 1.0;
+
+  iy = 4 * quad + iy + 1;
+  double yf = (4.0 * day - 4.0 * (1 / ((iy % 4) + 1)) - (iy % 4) - 2.0) / 1461.0;
+  double t = iy + yf;
+
+  double elm = fmod(4.881628 + twopi * yf + 0.00013420 * t, twopi);
+  double gamma = 4.908230 + 3.0005e-4 * t;
+  double em = elm - gamma;
+  double eps0 = 0.40931975 - 2.27e-6 * t;
+  double e = 0.016751 - 4.2e-7 * t;
+  double esq = e * e;
+  double v = em + 2.0 * e * sin(em) + 1.25 * esq * sin(2.0 * em);
+  double elt = v + gamma;
+  double elmm = fmod(4.72 + 83.9971 * t, twopi);
+
+  double coselt = cos(elt);
+  double sineps = sin(eps0);
+  double coseps = cos(eps0);
+  double w2 = -speed * (coselt + e * cos(gamma));
+  double selmm = sin(elmm);
+  double celmm = cos(elmm);
+
+  vel[0] = aukm * (speed * (sin(elt) + e * sin(gamma)) + semb * selmm);
+  vel[1] = aukm * (w2 - semb * celmm) * coseps;
+  vel[2] = aukm * w2 * sineps;
+}
+
+/* Compute radial velocity (km/s) of the observatory in the direction of the
+ * source with respect to LSR (dolsr=true) or the barycentre (dolsr=false),
+ * matching atlod's VelRad. */
+static double compute_veldop(bool dolsr, double jday, double raapp, double decapp,
+                             double raepo, double decepo, double lst, double lat) {
+  double lmnapp[3], velsite[3], velearth[3];
+  sph2lmn(raapp, decapp, lmnapp);
+  vsite_vel(lat, lst, velsite);
+  vearth_vel(jday, velearth);
+
+  double vel = 0.0;
+  for (int i = 0; i < 3; i++) {
+    vel -= (velsite[i] + velearth[i]) * lmnapp[i];
+  }
+
+  if (dolsr) {
+    static const double velsun[3] = { -0.29000, 17.31726, -10.00141 };
+    double lmn2000[3];
+    sph2lmn(raepo, decepo, lmn2000);
+    for (int i = 0; i < 3; i++) {
+      vel += lmn2000[i] * velsun[i];
+    }
+  }
+
+  return vel;
+}
 
 static int stokes_to_miriad_pol(StokesParameter s) {
   switch (s) {
@@ -244,6 +323,7 @@ int main(int argc, char *argv[]) {
   bool notsys = (strstr(options_str, "notsys") != NULL);
   bool nozoom = (strstr(options_str, "nozoom") != NULL);
   bool nomerge = (strstr(options_str, "nomerge") != NULL);
+  bool bary = (strstr(options_str, "bary") != NULL);
 
   bool sel_mask[MAX_BDF_SPW + 1];
   memset(sel_mask, 0, sizeof(sel_mask));
@@ -310,7 +390,7 @@ int main(int argc, char *argv[]) {
   uvputvrd_c(tno, "height", &height_d, 1);
   uvputvrr_c(tno, "evector", &evector_f, 1);
   uvputvri_c(tno, "mount", &mount_i, 1);
-  uvputvra_c(tno, "veltype", "VELO-LSR");
+  uvputvra_c(tno, "veltype", bary ? "VELO-HEL" : "VELO-LSR");
   uvputvra_c(tno, "telescop", telescop);
   uvputvra_c(tno, "instrume", "BIGCAT");
   uvputvra_c(tno, "observer", observer);
@@ -552,12 +632,15 @@ int main(int argc, char *argv[]) {
       double local_ha = lst - obsra;
       float chi_f = (float)atan2(sin(local_ha),
                                  tan(lat_d) * cos(obsdec) - sin(obsdec) * cos(local_ha));
+      float veldop_int_f = (float)compute_veldop(!bary, jd, obsra, obsdec,
+                                                 ra_rad, dec_rad, lst, lat_d);
 
       uvputvrd_c(tno, "obsra", &obsra, 1);
       uvputvrd_c(tno, "obsdec", &obsdec, 1);
       uvputvrd_c(tno, "lst", &lst, 1);
       uvputvrr_c(tno, "inttime", &inttime, 1);
       uvputvrr_c(tno, "chi", &chi_f, 1);
+      uvputvrr_c(tno, "veldop", &veldop_int_f, 1);
 
       /* Weather if available */
       for (WeatherTable *w = ds->asdm.weather_table_head; w != NULL; w = w->next) {
