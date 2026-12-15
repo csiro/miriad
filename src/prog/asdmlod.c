@@ -132,10 +132,11 @@ static double compute_veldop(bool dolsr, double jday, double raapp, double decap
   return vel;
 }
 
-/* Miriad tasks (e.g. uvlist) use 32-char buffers for string uv variables. */
+/* Miriad tasks (e.g. uvlist) use 32-char buffers for string uv variables,
+ * and uvgetvr_c requires length + 1 <= bufsize (for NUL termination), so max 31 chars. */
 static void put_uv_str(int tno, const char *name, const char *val) {
-  char buf[33];
-  snprintf(buf, sizeof(buf), "%.32s", (val != NULL) ? val : "");
+  char buf[32];
+  snprintf(buf, sizeof(buf), "%.31s", (val != NULL) ? val : "");
   uvputvra_c(tno, name, buf);
 }
 
