@@ -132,6 +132,13 @@ static double compute_veldop(bool dolsr, double jday, double raapp, double decap
   return vel;
 }
 
+/* Miriad tasks (e.g. uvlist) use 32-char buffers for string uv variables. */
+static void put_uv_str(int tno, const char *name, const char *val) {
+  char buf[33];
+  snprintf(buf, sizeof(buf), "%.32s", (val != NULL) ? val : "");
+  uvputvra_c(tno, name, buf);
+}
+
 static int stokes_to_miriad_pol(StokesParameter s) {
   switch (s) {
     case STOKESPARAMETER_I:  return 1;
@@ -390,12 +397,12 @@ int main(int argc, char *argv[]) {
   uvputvrd_c(tno, "height", &height_d, 1);
   uvputvrr_c(tno, "evector", &evector_f, 1);
   uvputvri_c(tno, "mount", &mount_i, 1);
-  uvputvra_c(tno, "veltype", bary ? "VELO-HEL" : "VELO-LSR");
-  uvputvra_c(tno, "telescop", telescop);
-  uvputvra_c(tno, "instrume", "BIGCAT");
-  uvputvra_c(tno, "observer", observer);
-  uvputvra_c(tno, "project", project);
-  uvputvra_c(tno, "sctype", sctype);
+  put_uv_str(tno, "veltype", bary ? "VELO-HEL" : "VELO-LSR");
+  put_uv_str(tno, "telescop", telescop);
+  put_uv_str(tno, "instrume", "BIGCAT");
+  put_uv_str(tno, "observer", observer);
+  put_uv_str(tno, "project", project);
+  put_uv_str(tno, "sctype", sctype);
   uvputvrr_c(tno, "jyperk", &jyperk_f, 1);
   uvputvrr_c(tno, "smonrms", &smonrms_f, 1);
   uvputvri_c(tno, "nbin", &nbin_i, 1);
@@ -599,8 +606,8 @@ int main(int argc, char *argv[]) {
       ra_rad = src->direction[0];
       dec_rad = src->direction[1];
     }
-    uvputvra_c(tno, "source", src_name);
-    uvputvra_c(tno, "calcode", calcode);
+    put_uv_str(tno, "source", src_name);
+    put_uv_str(tno, "calcode", calcode);
     uvputvrd_c(tno, "ra", &ra_rad, 1);
     uvputvrd_c(tno, "dec", &dec_rad, 1);
     uvputvrd_c(tno, "pntra", &ra_rad, 1);
