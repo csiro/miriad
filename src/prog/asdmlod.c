@@ -140,6 +140,42 @@ static void put_uv_str(int tno, const char *name, const char *val) {
   uvputvra_c(tno, name, buf);
 }
 
+static void decimal_to_base62(unsigned long long decimal_num, char *out,
+                              size_t out_size) {
+  static const char base62[] =
+      "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
+  if (out_size == 0) return;
+  if (decimal_num == 0) {
+    snprintf(out, out_size, "0");
+    return;
+  }
+  char tmp[32];
+  size_t len = 0;
+  while (decimal_num > 0 && len < sizeof(tmp)) {
+    tmp[len++] = base62[decimal_num % 62ULL];
+    decimal_num /= 62ULL;
+  }
+  size_t n = (len < out_size - 1) ? len : (out_size - 1);
+  for (size_t i = 0; i < n; i++) {
+    out[i] = tmp[len - 1 - i];
+  }
+  out[n] = '\0';
+}
+
+/* Reverse add_schedulingblock_summary's "uid://ATCA/X%llx/X%llx" encoding. */
+static bool decode_atca_project_uid(const char *uid, char *semester_out,
+                                    size_t semester_size, char *project_out,
+                                    size_t project_size) {
+  if (uid == NULL) return false;
+  unsigned long long sem_dec = 0, proj_dec = 0;
+  if (sscanf(uid, "uid://ATCA/X%llx/X%llx", &sem_dec, &proj_dec) != 2) {
+    return false;
+  }
+  decimal_to_base62(sem_dec, semester_out, semester_size);
+  decimal_to_base62(proj_dec, project_out, project_size);
+  return true;
+}
+
 static int stokes_to_miriad_pol(StokesParameter s) {
   switch (s) {
     case STOKESPARAMETER_I:  return 1;
@@ -368,13 +404,23 @@ int main(int argc, char *argv[]) {
   const char *telescop = (ds->telescope_name[0] != '\0') ? ds->telescope_name : "ATCA";
   const char *observer = "BIGCAT";
   const char *project = "BIGCAT";
+  char decoded_semester[32] = "";
+  char decoded_project[32] = "";
   const char *sctype = "ATCA";
   if (ds->asdm.execblock_table_head != NULL) {
     ExecBlockTable *eb = ds->asdm.execblock_table_head;
     if (eb->telescopeName[0] != '\0') telescop = eb->telescopeName;
     if (eb->observerName[0] != '\0') observer = eb->observerName;
     if (eb->configName[0] != '\0') sctype = eb->configName;
-    if (eb->projectUID.entity_uid[0] != '\0') project = eb->projectUID.entity_uid;
+    if (eb->projectUID.entity_uid[0] != '\0') {
+      if (decode_atca_project_uid(eb->projectUID.entity_uid,
+                                  decoded_semester, sizeof(decoded_semester),
+                                  decoded_project, sizeof(decoded_project))) {
+        project = decoded_project;
+      } else {
+        project = eb->projectUID.entity_uid;
+      }
+    }
   }
 
   float epoch_f = 2000.0f;
