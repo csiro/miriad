@@ -243,6 +243,41 @@ static SourceTable *find_source(DataSet *ds, int source_id) {
   return NULL;
 }
 
+static ScanTable *find_scan(DataSet *ds, int scan_number) {
+  for (ScanTable *s = ds->asdm.scan_table_head; s != NULL; s = s->next) {
+    if (s->scanNumber == scan_number) return s;
+  }
+  return NULL;
+}
+
+static const char *scan_intent_string(ScanIntent intent) {
+  static const char *names[] = SCANINTENT_STRINGS;
+  if ((int)intent >= 0 && (int)intent < SCANINTENT_COUNT) {
+    return names[(int)intent];
+  }
+  return "UNSPECIFIED";
+}
+
+static void dataset_basename(const char *path, char *out, size_t out_size) {
+  if (out_size == 0) return;
+  if (path == NULL || path[0] == '\0') {
+    out[0] = '\0';
+    return;
+  }
+  size_t end = strlen(path);
+  while (end > 1 && path[end - 1] == '/') {
+    end--;
+  }
+  size_t start = end;
+  while (start > 0 && path[start - 1] != '/') {
+    start--;
+  }
+  size_t len = end - start;
+  if (len >= out_size) len = out_size - 1;
+  memcpy(out, path + start, len);
+  out[len] = '\0';
+}
+
 static bool spw_selected(int idx1, const bool *sel_mask, bool has_sel) {
   if (!has_sel) return true;
   if (idx1 < 1 || idx1 > MAX_BDF_SPW) return false;
@@ -406,12 +441,13 @@ int main(int argc, char *argv[]) {
   const char *project = "BIGCAT";
   char decoded_semester[32] = "";
   char decoded_project[32] = "";
-  const char *sctype = "ATCA";
+  char ds_name[256] = "";
+  dataset_basename(in_paths[in_idx], ds_name, sizeof(ds_name));
+  const char *sctype = "UNSPECIFIED";
   if (ds->asdm.execblock_table_head != NULL) {
     ExecBlockTable *eb = ds->asdm.execblock_table_head;
     if (eb->telescopeName[0] != '\0') telescop = eb->telescopeName;
     if (eb->observerName[0] != '\0') observer = eb->observerName;
-    if (eb->configName[0] != '\0') sctype = eb->configName;
     if (eb->projectUID.entity_uid[0] != '\0') {
       if (decode_atca_project_uid(eb->projectUID.entity_uid,
                                   decoded_semester, sizeof(decoded_semester),
@@ -450,6 +486,9 @@ int main(int argc, char *argv[]) {
   put_uv_str(tno, "observer", observer);
   put_uv_str(tno, "project", project);
   put_uv_str(tno, "sctype", sctype);
+  if (ds_name[0] != '\0') {
+    put_uv_str(tno, "name", ds_name);
+  }
   uvputvrr_c(tno, "jyperk", &jyperk_f, 1);
   uvputvrr_c(tno, "smonrms", &smonrms_f, 1);
   uvputvri_c(tno, "nbin", &nbin_i, 1);
@@ -638,6 +677,14 @@ int main(int argc, char *argv[]) {
     uvputvrd_c(tno, "sdf", sdf, nspect);
     uvputvrd_c(tno, "restfreq", restfreq, nspect);
 
+    /* Scan intent -> sctype */
+    ScanTable *scn = find_scan(ds, mrow->scanNumber);
+    if (scn != NULL && scn->numIntent > 0 && scn->scanIntent != NULL) {
+      put_uv_str(tno, "sctype", scan_intent_string(scn->scanIntent[0]));
+    } else {
+      put_uv_str(tno, "sctype", "UNSPECIFIED");
+    }
+
     /* Field & Source coordinates */
     FieldTable *fld = find_field(ds, mrow->fieldId.id);
     SourceTable *src = (fld != NULL) ? find_source(ds, fld->sourceId) : NULL;
@@ -686,6 +733,13 @@ int main(int argc, char *argv[]) {
       double local_ha = lst - obsra;
       float chi_f = (float)atan2(sin(local_ha),
                                  tan(lat_d) * cos(obsdec) - sin(obsdec) * cos(local_ha));
+      double el_rad = asin(sin(lat_d) * sin(obsdec) +
+                           cos(lat_d) * cos(obsdec) * cos(local_ha));
+      double az_rad = atan2(-cos(obsdec) * sin(local_ha),
+                            cos(lat_d) * sin(obsdec) -
+                            sin(lat_d) * cos(obsdec) * cos(local_ha));
+      double antaz_deg = az_rad * 180.0 / M_PI;
+      double antel_deg = el_rad * 180.0 / M_PI;
       float veldop_int_f = (float)compute_veldop(!bary, jd, obsra, obsdec,
                                                  ra_rad, dec_rad, lst, lat_d);
 
@@ -694,6 +748,8 @@ int main(int argc, char *argv[]) {
       uvputvrd_c(tno, "lst", &lst, 1);
       uvputvrr_c(tno, "inttime", &inttime, 1);
       uvputvrr_c(tno, "chi", &chi_f, 1);
+      uvputvrd_c(tno, "antaz", &antaz_deg, 1);
+      uvputvrd_c(tno, "antel", &antel_deg, 1);
       uvputvrr_c(tno, "veldop", &veldop_int_f, 1);
 
       /* Weather if available */
