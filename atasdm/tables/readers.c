@@ -832,7 +832,11 @@ static void read_syscal_table(DataSet *ds, asdmlib_err *err) {
               arr[i][j] = strtod(at.tokens[i * at.dims[1] + j], NULL);
             }
           }
-          if (strcmp(nm, "tsysSpectrum") == 0) r->tsysSpectrum = arr;
+          if (strcmp(nm, "tsysSpectrum") == 0) {
+            r->tsysSpectrum = arr;
+            r->numReceptor = at.dims[0];
+            r->numChan = at.dims[1];
+          }
           else if (strcmp(nm, "tantSpectrum") == 0) r->tantSpectrum = arr;
           else if (strcmp(nm, "tcalSpectrum") == 0) r->tcalSpectrum = arr;
           else if (strcmp(nm, "trxSpectrum") == 0) r->trxSpectrum = arr;

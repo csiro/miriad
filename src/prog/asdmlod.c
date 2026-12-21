@@ -136,7 +136,8 @@ static double compute_veldop(bool dolsr, double jday, double raapp, double decap
  * and uvgetvr_c requires length + 1 <= bufsize (for NUL termination), so max 31 chars. */
 static void put_uv_str(int tno, const char *name, const char *val) {
   char buf[32];
-  snprintf(buf, sizeof(buf), "%.31s", (val != NULL) ? val : "");
+  snprintf(buf, sizeof(buf), "%.31s",
+           (val != NULL && val[0] != '\0') ? val : " ");
   uvputvra_c(tno, name, buf);
 }
 
@@ -284,16 +285,32 @@ static bool spw_selected(int idx1, const bool *sel_mask, bool has_sel) {
   return sel_mask[idx1];
 }
 
+static bool axes_has_axis(const AxisName *axes, int n_axes, AxisName target) {
+  for (int a = 0; a < n_axes; a++) {
+    if (axes[a] == target) return true;
+  }
+  return false;
+}
+
+static bool axes_has_pol(const AxisName *axes, int n_axes) {
+  return axes_has_axis(axes, n_axes, AXISNAME_POL) ||
+         axes_has_axis(axes, n_axes, AXISNAME_STO);
+}
+
 /* Compute flat element index in BDF crossData / autoData / flags.
  * Handles variable-length SPWs by treating (SPW, SPP) as a single flat
- * channel axis of length total_bdf_chan at position flat_chan = spw_offset[spw] + ch.
+ * channel axis of length total_bdf_chan at position flat_chan = spw_offset[spw] + ch
+ * when SPP is present, or (num_spw, spw_idx) when SPW appears without SPP.
+ * Also collapses combined "BAL ANT" (parsed as BAL followed by ANT) into one axis.
  */
 static size_t bdf_flat_index(const AxisName *axes, int n_axes,
-                             int n_bal_or_ant, int total_bdf_chan, int n_pol,
-                             int bal_ant_idx, int flat_chan, int pol_idx,
-                             bool has_pol_axis) {
+                             int n_bal_or_ant, int num_spw, int total_bdf_chan,
+                             int n_pol, int bal_ant_idx, int spw_idx,
+                             int flat_chan, int pol_idx) {
   size_t idx = 0;
+  bool seen_bal_or_ant = false;
   bool seen_spw_or_spp = false;
+  bool has_spp = axes_has_axis(axes, n_axes, AXISNAME_SPP);
   for (int a = 0; a < n_axes; a++) {
     int len = 1;
     int pos = 0;
@@ -307,7 +324,12 @@ static size_t bdf_flat_index(const AxisName *axes, int n_axes,
       case AXISNAME_BAL:
       case AXISNAME_ANT:
       case AXISNAME_BALANT:
-        len = n_bal_or_ant; pos = bal_ant_idx;
+        if (seen_bal_or_ant) {
+          continue;
+        }
+        seen_bal_or_ant = true;
+        len = n_bal_or_ant;
+        pos = bal_ant_idx;
         break;
       case AXISNAME_SPW:
       case AXISNAME_SPP:
@@ -315,12 +337,18 @@ static size_t bdf_flat_index(const AxisName *axes, int n_axes,
           continue;
         }
         seen_spw_or_spp = true;
-        len = total_bdf_chan;
-        pos = flat_chan;
+        if (has_spp) {
+          len = total_bdf_chan;
+          pos = flat_chan;
+        } else {
+          len = (num_spw > 0) ? num_spw : 1;
+          pos = spw_idx;
+        }
         break;
       case AXISNAME_POL:
-        if (!has_pol_axis) continue;
-        len = n_pol; pos = pol_idx;
+      case AXISNAME_STO:
+        len = (n_pol > 0) ? n_pol : 1;
+        pos = (pol_idx < len) ? pol_idx : 0;
         break;
       default:
         len = 1; pos = 0;
@@ -329,6 +357,97 @@ static size_t bdf_flat_index(const AxisName *axes, int n_axes,
     idx = idx * (size_t)len + (size_t)pos;
   }
   return idx;
+}
+
+static void stokes_receptors(StokesParameter s, int *r1, int *r2) {
+  switch (s) {
+    case STOKESPARAMETER_YY:
+    case STOKESPARAMETER_LL:
+      *r1 = 1; *r2 = 1;
+      break;
+    case STOKESPARAMETER_XY:
+    case STOKESPARAMETER_RL:
+      *r1 = 0; *r2 = 1;
+      break;
+    case STOKESPARAMETER_YX:
+    case STOKESPARAMETER_LR:
+      *r1 = 1; *r2 = 0;
+      break;
+    default:
+      *r1 = 0; *r2 = 0;
+      break;
+  }
+}
+
+static bool syscal_matches_time(const SysCal *sc, ArrayTime mid_time, int tier) {
+  ArrayTime t0 = sc->timeInterval.start;
+  Interval dur = sc->timeInterval.duration;
+  if (tier == 0) {
+    /* Primary match: covers atasdm [start, start + dur) and per-integ ALMA (mid, dur) */
+    if (dur > 0) {
+      return (mid_time >= t0) && (mid_time < t0 + (ArrayTime)dur);
+    }
+    return (t0 == 0 && dur == 0) || (mid_time == t0);
+  }
+  if (tier == 1) {
+    /* ALMA multi-integration midpoint convention: [mid - dur/2, mid + dur/2] */
+    if (dur > 0) {
+      ArrayTime half = (ArrayTime)dur / 2;
+      ArrayTime lo = (t0 > half) ? (t0 - half) : 0;
+      ArrayTime hi = t0 + ((ArrayTime)dur - half);
+      return (mid_time >= lo) && (mid_time <= hi);
+    }
+    return false;
+  }
+  /* Tier 2: closed [start, start + dur] fallback when no half-open/midpoint row matched */
+  if (dur > 0) {
+    return (mid_time >= t0) && (mid_time <= t0 + (ArrayTime)dur);
+  }
+  return false;
+}
+
+static bool find_syscal_tsys(DataSet *ds, int ant_id, int sw_id,
+                             ArrayTime mid_time, float *tx_out, float *ty_out) {
+  const SysCal *best = NULL;
+  for (int tier = 0; tier < 3 && best == NULL; tier++) {
+    for (const SysCal *sc = ds->asdm.syscal_table_head; sc != NULL; sc = sc->next) {
+      if (sc->antennaId.id != ant_id || sc->spectralWindowId.id != sw_id) continue;
+      if (!sc->tsysFlag || sc->tsysSpectrum == NULL || sc->numReceptor < 1) continue;
+      if (!syscal_matches_time(sc, mid_time, tier)) continue;
+      if (best == NULL ||
+          (sc->timeInterval.duration > 0 &&
+           (best->timeInterval.duration <= 0 ||
+            sc->timeInterval.duration < best->timeInterval.duration))) {
+        best = sc;
+      }
+    }
+  }
+  if (best == NULL) return false;
+
+  int nch = (best->numChan > 0) ? best->numChan : 1;
+  double sum_x = 0.0, sum_y = 0.0;
+  int cnt_x = 0, cnt_y = 0;
+  for (int c = 0; c < nch; c++) {
+    double vx = best->tsysSpectrum[0][c];
+    if (isfinite(vx) && vx > 0.0) {
+      sum_x += vx;
+      cnt_x++;
+    }
+    if (best->numReceptor > 1 && best->tsysSpectrum[1] != NULL) {
+      double vy = best->tsysSpectrum[1][c];
+      if (isfinite(vy) && vy > 0.0) {
+        sum_y += vy;
+        cnt_y++;
+      }
+    }
+  }
+  float tx = (cnt_x > 0) ? (float)(sum_x / cnt_x) : (float)best->tsysSpectrum[0][0];
+  float ty = (best->numReceptor > 1 && best->tsysSpectrum[1] != NULL)
+                 ? ((cnt_y > 0) ? (float)(sum_y / cnt_y) : (float)best->tsysSpectrum[1][0])
+                 : tx;
+  *tx_out = tx;
+  *ty_out = ty;
+  return true;
 }
 
 static int parse_antenna_number(const char *name, int fallback_id_plus_1) {
@@ -345,16 +464,9 @@ static int parse_antenna_number(const char *name, int fallback_id_plus_1) {
   return fallback_id_plus_1;
 }
 
-static bool flags_use_ant_axis(const AxisName *axes, int n_axes) {
-  for (int a = 0; a < n_axes; a++) {
-    if (axes[a] == AXISNAME_ANT) return true;
-    if (axes[a] == AXISNAME_BAL || axes[a] == AXISNAME_BALANT) return false;
-  }
-  return false;
-}
-
 typedef struct {
   int bdf_sw;
+  int sw_id;
   int nchan;
   int chan_offset_in_bdf;
   double start_hz;
@@ -380,8 +492,17 @@ int main(int argc, char *argv[]) {
   int n_inputs = 0;
   char in_buf[1024] = "";
   char out_path[1024] = "";
-  char ifsel_str[256] = "";
-  char options_str[256] = "";
+  char tok_buf[256] = "";
+
+  bool noauto = false;
+  bool notsys = false;
+  bool nozoom = false;
+  bool nomerge = false;
+  bool bary = false;
+
+  bool sel_mask[MAX_BDF_SPW + 1];
+  memset(sel_mask, 0, sizeof(sel_mask));
+  bool has_sel = false;
 
   keyini_c(argc, argv);
   while (n_inputs < MAX_INPUTS) {
@@ -390,31 +511,76 @@ int main(int argc, char *argv[]) {
     in_paths[n_inputs++] = strdup(in_buf);
   }
   keya_c("out", out_path, "");
-  keya_c("ifsel", ifsel_str, "");
-  keya_c("options", options_str, "");
+
+  while (true) {
+    keya_c("ifsel", tok_buf, "");
+    if (tok_buf[0] == '\0') break;
+    has_sel = true;
+    char *save = NULL;
+    for (char *sub = strtok_r(tok_buf, ", ", &save); sub != NULL;
+         sub = strtok_r(NULL, ", ", &save)) {
+      char *dash = strchr(sub, '-');
+      if (dash != NULL && dash != sub) {
+        char *end1 = NULL, *end2 = NULL;
+        long lo = strtol(sub, &end1, 10);
+        long hi = strtol(dash + 1, &end2, 10);
+        if (end1 != dash || *end2 != '\0' || lo < 1 || hi < lo || hi > MAX_BDF_SPW) {
+          char msg[256];
+          snprintf(msg, sizeof(msg), "Invalid ifsel range '%s'.", sub);
+          bug_c('f', msg);
+        }
+        for (long v = lo; v <= hi; v++) sel_mask[v] = true;
+      } else {
+        char *endp = NULL;
+        long v = strtol(sub, &endp, 10);
+        if (*endp != '\0' || v < 1 || v > MAX_BDF_SPW) {
+          char msg[256];
+          snprintf(msg, sizeof(msg), "Invalid ifsel value '%s'.", sub);
+          bug_c('f', msg);
+        }
+        sel_mask[v] = true;
+      }
+    }
+  }
+
+  static const char *const valid_opts[] = {
+      "noauto", "notsys", "nozoom", "nomerge", "bary"};
+  bool *const opt_flags[] = {&noauto, &notsys, &nozoom, &nomerge, &bary};
+  const int n_valid_opts = (int)(sizeof(valid_opts) / sizeof(valid_opts[0]));
+
+  while (true) {
+    keya_c("options", tok_buf, "");
+    if (tok_buf[0] == '\0') break;
+    char *save = NULL;
+    for (char *sub = strtok_r(tok_buf, ", ", &save); sub != NULL;
+         sub = strtok_r(NULL, ", ", &save)) {
+      size_t olen = strlen(sub);
+      for (size_t k = 0; k < olen; k++) {
+        sub[k] = (char)tolower((unsigned char)sub[k]);
+      }
+      int matched = -1;
+      for (int k = 0; k < n_valid_opts; k++) {
+        if (strncmp(sub, valid_opts[k], olen) == 0) {
+          if (matched >= 0) {
+            char msg[256];
+            snprintf(msg, sizeof(msg), "Ambiguous option '%s'.", sub);
+            bug_c('f', msg);
+          }
+          matched = k;
+        }
+      }
+      if (matched < 0) {
+        char msg[256];
+        snprintf(msg, sizeof(msg), "Unrecognised option '%s'.", sub);
+        bug_c('f', msg);
+      }
+      *opt_flags[matched] = true;
+    }
+  }
   keyfin_c();
 
   if (n_inputs == 0 || out_path[0] == '\0') {
     bug_c('f', "Both 'in' and 'out' parameters must be specified.");
-  }
-
-  bool noauto = (strstr(options_str, "noauto") != NULL);
-  bool notsys = (strstr(options_str, "notsys") != NULL);
-  bool nozoom = (strstr(options_str, "nozoom") != NULL);
-  bool nomerge = (strstr(options_str, "nomerge") != NULL);
-  bool bary = (strstr(options_str, "bary") != NULL);
-
-  bool sel_mask[MAX_BDF_SPW + 1];
-  memset(sel_mask, 0, sizeof(sel_mask));
-  bool has_sel = false;
-  if (ifsel_str[0] != '\0') {
-    has_sel = true;
-    char *tok = strtok(ifsel_str, ", ");
-    while (tok != NULL) {
-      int v = atoi(tok);
-      if (v >= 1 && v <= MAX_BDF_SPW) sel_mask[v] = true;
-      tok = strtok(NULL, ", ");
-    }
   }
 
   int tno = 0;
@@ -428,11 +594,18 @@ int main(int argc, char *argv[]) {
     memset(&err, 0, sizeof(err));
     int ds_fd = dataset_open_read(in_paths[in_idx], &err);
     if (ds_fd < 0) {
-      bug_c('f', "Failed to open ASDM dataset.");
+      char errmsg[2048];
+      snprintf(errmsg, sizeof(errmsg), "Failed to open ASDM dataset '%s'.",
+               in_paths[in_idx]);
+      bug_c('f', errmsg);
     }
     DataSet *ds = dataset_get(ds_fd, &err);
     if (ds == NULL) {
-      bug_c('f', "Failed to access ASDM dataset structure.");
+      char errmsg[2048];
+      snprintf(errmsg, sizeof(errmsg),
+               "Failed to access ASDM dataset structure for '%s'.",
+               in_paths[in_idx]);
+      bug_c('f', errmsg);
     }
 
   /* Telescope & site metadata */
@@ -544,7 +717,14 @@ int main(int argc, char *argv[]) {
   /* Process each MainTable row (each subscan / BDF file) */
   for (MainTable *mrow = ds->asdm.main_table_head; mrow != NULL; mrow = mrow->next) {
     ConfigDescriptionTable *cd = find_configdesc(ds, mrow->configDescriptionId.id);
-    if (cd == NULL) continue;
+    if (cd == NULL) {
+      char errmsg[2048];
+      snprintf(errmsg, sizeof(errmsg),
+               "Missing ConfigDescription_%d referenced in ASDM dataset '%s' (BDF '%s').",
+               mrow->configDescriptionId.id, in_paths[in_idx],
+               mrow->dataUID.entity_uid);
+      bug_c('f', errmsg);
+    }
 
     /* Map ConfigDescription antennas to our ant_xyz indices and Miriad antenna numbers */
     int cd_nant = cd->numAntenna;
@@ -566,8 +746,11 @@ int main(int argc, char *argv[]) {
     BdfHeader bhdr;
     BdfReader *br = bdf_reader_open(ds, mrow->dataUID.entity_uid, &bhdr, &err);
     if (br == NULL) {
-      memset(&err, 0, sizeof(err));
-      continue;
+      char errmsg[2048];
+      snprintf(errmsg, sizeof(errmsg),
+               "Failed to open BDF '%s' in ASDM dataset '%s'.",
+               mrow->dataUID.entity_uid, in_paths[in_idx]);
+      bug_c('f', errmsg);
     }
 
     int bdf_chan_offsets[MAX_BDF_SPW];
@@ -602,6 +785,7 @@ int main(int argc, char *argv[]) {
       if (start_hz == 0.0) start_hz = sw->refFreq;
 
       slices[n_slices].bdf_sw = d;
+      slices[n_slices].sw_id = sw->spectralWindowId.id;
       slices[n_slices].nchan = nc;
       slices[n_slices].chan_offset_in_bdf = (d < bhdr.num_spw) ? bdf_chan_offsets[d] : 0;
       slices[n_slices].start_hz = start_hz;
@@ -710,8 +894,40 @@ int main(int argc, char *argv[]) {
     int npol = pol_tbl->numCorr;
     if (npol > MAX_POL) npol = MAX_POL;
     int n_bl = (cd_nant * (cd_nant - 1)) / 2;
-    bool flg_ant_axis = flags_use_ant_axis(bhdr.axes_flags, bhdr.num_axes_flags);
-    int n_flg_bal = flg_ant_axis ? cd_nant : n_bl;
+    int bdf_num_spw = (bhdr.num_spw > 0) ? bhdr.num_spw : cd->numDataDescription;
+
+    bool flg_has_bal = axes_has_axis(bhdr.axes_flags, bhdr.num_axes_flags, AXISNAME_BAL) ||
+                       axes_has_axis(bhdr.axes_flags, bhdr.num_axes_flags, AXISNAME_BALANT);
+    bool flg_has_ant = axes_has_axis(bhdr.axes_flags, bhdr.num_axes_flags, AXISNAME_ANT) ||
+                       axes_has_axis(bhdr.axes_flags, bhdr.num_axes_flags, AXISNAME_BALANT);
+    bool flg_has_pol = axes_has_pol(bhdr.axes_flags, bhdr.num_axes_flags);
+    bool flg_has_spp = axes_has_axis(bhdr.axes_flags, bhdr.num_axes_flags, AXISNAME_SPP);
+    int flg_freq_slots = flg_has_spp ? total_bdf_chan : (bdf_num_spw > 0 ? bdf_num_spw : 1);
+
+    int auto_npol_hdr = (bhdr.num_spw > 0 && bhdr.spws[0].num_sd_pol > 0)
+                            ? bhdr.spws[0].num_sd_pol : 2;
+    if (auto_npol_hdr > npol) auto_npol_hdr = npol;
+
+    int flg_cross_npol = flg_has_pol ? npol : 1;
+    int flg_ant_npol = flg_has_pol ? auto_npol_hdr : 1;
+    if (flg_has_pol && flg_freq_slots > 0 && bhdr.flags_size > 0) {
+      if (flg_has_bal && !flg_has_ant && n_bl > 0) {
+        size_t base = (size_t)n_bl * (size_t)flg_freq_slots;
+        if (bhdr.flags_size % base == 0) {
+          flg_cross_npol = (int)(bhdr.flags_size / base);
+        }
+      } else if (flg_has_ant && !flg_has_bal && cd_nant > 0) {
+        size_t base = (size_t)cd_nant * (size_t)flg_freq_slots;
+        if (bhdr.flags_size % base == 0) {
+          flg_ant_npol = (int)(bhdr.flags_size / base);
+        }
+      } else if (flg_has_bal && flg_has_ant && (n_bl + cd_nant) > 0) {
+        size_t uniform_base = (size_t)(n_bl + cd_nant) * (size_t)flg_freq_slots;
+        if (bhdr.flags_size == uniform_base * (size_t)npol) {
+          flg_ant_npol = npol;
+        }
+      }
+    }
 
     float *vis_buf = (float *)malloc((size_t)(2 * total_chan) * sizeof(float));
     int *flg_buf = (int *)malloc((size_t)total_chan * sizeof(int));
@@ -722,10 +938,14 @@ int main(int argc, char *argv[]) {
       double jd = mjd + 2400000.5;
       float inttime = (float)((double)integ.interval_ns * 1e-9);
 
-      /* Apparent coordinates & GAST/LST via SOFA */
-      double obsra = ra_rad, obsdec = dec_rad, eo = 0.0;
+      /* Apparent coordinates & GAST/LST via SOFA.
+       * iauAtci13 returns CIRS right ascension (ri) measured from the CIO;
+       * subtract the equation of the origins (eo) to obtain equinox-based
+       * apparent RA matching GAST and LST. */
+      double ri = ra_rad, obsdec = dec_rad, eo = 0.0;
       iauAtci13(ra_rad, dec_rad, 0.0, 0.0, 0.0, 0.0, 2400000.5, mjd,
-                &obsra, &obsdec, &eo);
+                &ri, &obsdec, &eo);
+      double obsra = iauAnp(ri - eo);
       double gast = iauGmst06(2400000.5, mjd, 2400000.5, mjd) +
                     iauEe06a(2400000.5, mjd);
       double lst = fmod(gast + lon_d, 2.0 * M_PI);
@@ -770,21 +990,29 @@ int main(int argc, char *argv[]) {
         }
       }
 
-      /* SysCal Tsys if available and not disabled; otherwise fall back to nominal 30 K */
+      /* SysCal Tsys matched by antenna, spectral window, and integration time;
+       * falls back to nominal 30 K when no matching row exists. */
       if (!notsys) {
         float tsys_arr[MAX_ANT * MAXWIN];
         float xtsys_arr[MAX_ANT * MAXWIN];
         float ytsys_arr[MAX_ANT * MAXWIN];
         for (int w = 0; w < nspect; w++) {
           for (int a = 0; a < cd_nant; a++) {
-            float tx = 30.0f, ty = 30.0f;
-            for (SysCal *sc = ds->asdm.syscal_table_head; sc != NULL; sc = sc->next) {
-              if (sc->antennaId.id == cd->antennaId[a].id && sc->tsysFlag && sc->tsysSpectrum) {
-                tx = (float)sc->tsysSpectrum[0][0];
-                ty = (sc->numReceptor > 1) ? (float)sc->tsysSpectrum[1][0] : tx;
-                break;
+            double sum_tx = 0.0, sum_ty = 0.0;
+            int weight_sum = 0;
+            for (int si = 0; si < wins[w].n_slices; si++) {
+              SelectedSpwSlice *sl = &slices[wins[w].slice_idx[si]];
+              float stx = 0.0f, sty = 0.0f;
+              if (find_syscal_tsys(ds, cd->antennaId[a].id, sl->sw_id,
+                                   integ.mid_time, &stx, &sty)) {
+                int wt = (sl->nchan > 0) ? sl->nchan : 1;
+                sum_tx += (double)stx * wt;
+                sum_ty += (double)sty * wt;
+                weight_sum += wt;
               }
             }
+            float tx = (weight_sum > 0) ? (float)(sum_tx / weight_sum) : 30.0f;
+            float ty = (weight_sum > 0) ? (float)(sum_ty / weight_sum) : 30.0f;
             xtsys_arr[w * cd_nant + a] = tx;
             ytsys_arr[w * cd_nant + a] = ty;
             tsys_arr[w * cd_nant + a] = sqrtf(fmaxf(tx * ty, 0.0f));
@@ -795,88 +1023,133 @@ int main(int argc, char *argv[]) {
         uvputvrr_c(tno, "systemp", tsys_arr, nspect * cd_nant);
       }
 
-      /* Cross-correlations: loop i1 = 0..cd_nant-1, i2 = i1+1..cd_nant-1 */
-      double ha = gast - obsra;
-      double sha = sin(ha), cha = cos(ha);
-      double sdec = sin(obsdec), cdec = cos(obsdec);
-      double ns_per_m = 1e9 / C_M_S;
+      /* Cross-correlations: skip when BDF has no cross-data payload */
+      if (bhdr.correlation_mode != CORRELATIONMODE_AUTO_ONLY &&
+          integ.cross_data != NULL && integ.cross_num_floats > 0) {
+        double ha = gast - obsra;
+        double sha = sin(ha), cha = cos(ha);
+        double sdec = sin(obsdec), cdec = cos(obsdec);
+        double ns_per_m = 1e9 / C_M_S;
 
-      for (int i1 = 0; i1 < cd_nant; i1++) {
-        for (int i2 = i1 + 1; i2 < cd_nant; i2++) {
-          /* ALMA BDF / atasdm baseline_index() uses (i2 * (i2 - 1)) / 2 + i1 */
-          int bl = (i2 * (i2 - 1)) / 2 + i1;
-          int a1 = cd_ant_idx[i1];
-          int a2 = cd_ant_idx[i2];
-          double bx = ant_xyz[a1][0] - ant_xyz[a2][0];
-          double by = ant_xyz[a1][1] - ant_xyz[a2][1];
-          double bz = ant_xyz[a1][2] - ant_xyz[a2][2];
+        for (int i1 = 0; i1 < cd_nant; i1++) {
+          for (int i2 = i1 + 1; i2 < cd_nant; i2++) {
+            /* ALMA BDF / atasdm baseline_index() uses (i2 * (i2 - 1)) / 2 + i1 */
+            int bl = (i2 * (i2 - 1)) / 2 + i1;
+            int a1 = cd_ant_idx[i1];
+            int a2 = cd_ant_idx[i2];
+            double bx = ant_xyz[a1][0] - ant_xyz[a2][0];
+            double by = ant_xyz[a1][1] - ant_xyz[a2][1];
+            double bz = ant_xyz[a1][2] - ant_xyz[a2][2];
 
-          double preamble[5];
-          preamble[0] = ns_per_m * (bx * sha + by * cha);
-          preamble[1] = ns_per_m * (-bx * sdec * cha + by * sdec * sha + bz * cdec);
-          preamble[2] = ns_per_m * (bx * cdec * cha - by * cdec * sha + bz * sdec);
-          preamble[3] = jd;
-          preamble[4] = (double)(256 * cd_miriad_ant[i1] + cd_miriad_ant[i2]);
+            double preamble[5];
+            preamble[0] = ns_per_m * (bx * sha + by * cha);
+            preamble[1] = ns_per_m * (-bx * sdec * cha + by * sdec * sha + bz * cdec);
+            preamble[2] = ns_per_m * (bx * cdec * cha - by * cdec * sha + bz * sdec);
+            preamble[3] = jd;
+            preamble[4] = (double)(256 * cd_miriad_ant[i1] + cd_miriad_ant[i2]);
 
-          uvputvri_c(tno, "npol", &npol, 1);
-          for (int p = 0; p < npol; p++) {
-            int polcode = stokes_to_miriad_pol(pol_tbl->corrType[p]);
-            uvputvri_c(tno, "pol", &polcode, 1);
+            uvputvri_c(tno, "npol", &npol, 1);
+            for (int p = 0; p < npol; p++) {
+              StokesParameter st = pol_tbl->corrType[p];
+              int polcode = stokes_to_miriad_pol(st);
+              uvputvri_c(tno, "pol", &polcode, 1);
 
-            int out_ch = 0;
-            for (int w = 0; w < nspect; w++) {
-              for (int si = 0; si < wins[w].n_slices; si++) {
-                SelectedSpwSlice *sl = &slices[wins[w].slice_idx[si]];
-                for (int ch = 0; ch < sl->nchan; ch++, out_ch++) {
-                  int flat_ch = sl->chan_offset_in_bdf + ch;
-                  size_t eidx = bdf_flat_index(
-                      bhdr.axes_cross, bhdr.num_axes_cross,
-                      n_bl, total_bdf_chan, npol,
-                      bl, flat_ch, p, true);
-                  if (integ.cross_data && (2 * eidx + 1) < integ.cross_num_floats) {
-                    vis_buf[2 * out_ch]     = integ.cross_data[2 * eidx];
-                    vis_buf[2 * out_ch + 1] = integ.cross_data[2 * eidx + 1];
-                  } else {
-                    vis_buf[2 * out_ch] = 0.0f;
-                    vis_buf[2 * out_ch + 1] = 0.0f;
-                  }
-                  int good = 1;
-                  if (integ.flags && !flg_ant_axis) {
-                    size_t fidx = bdf_flat_index(
-                        bhdr.axes_flags, bhdr.num_axes_flags,
-                        n_flg_bal, total_bdf_chan, npol,
-                        bl, flat_ch, p, false);
-                    if (fidx < integ.flags_num && integ.flags[fidx] != 0) {
+              int out_ch = 0;
+              for (int w = 0; w < nspect; w++) {
+                for (int si = 0; si < wins[w].n_slices; si++) {
+                  SelectedSpwSlice *sl = &slices[wins[w].slice_idx[si]];
+                  for (int ch = 0; ch < sl->nchan; ch++, out_ch++) {
+                    int flat_ch = sl->chan_offset_in_bdf + ch;
+                    size_t eidx = bdf_flat_index(
+                        bhdr.axes_cross, bhdr.num_axes_cross,
+                        n_bl, bdf_num_spw, total_bdf_chan, npol,
+                        bl, sl->bdf_sw, flat_ch, p);
+                    int good = 1;
+                    if ((2 * eidx + 1) < integ.cross_num_floats) {
+                      vis_buf[2 * out_ch]     = integ.cross_data[2 * eidx];
+                      vis_buf[2 * out_ch + 1] = integ.cross_data[2 * eidx + 1];
+                    } else {
+                      vis_buf[2 * out_ch] = 0.0f;
+                      vis_buf[2 * out_ch + 1] = 0.0f;
                       good = 0;
                     }
+                    if (integ.flags != NULL && integ.flags_num > 0) {
+                      if (flg_has_bal) {
+                        int n_flg_items = (flg_has_ant && flg_ant_npol == flg_cross_npol)
+                                              ? (n_bl + cd_nant)
+                                              : n_bl;
+                        int fp1 = 0, fp2 = 0;
+                        if (flg_has_pol) {
+                          if (flg_cross_npol == 2 && npol == 4) {
+                            stokes_receptors(st, &fp1, &fp2);
+                          } else {
+                            fp1 = fp2 = (p < flg_cross_npol) ? p : 0;
+                          }
+                        }
+                        size_t fidx1 = bdf_flat_index(
+                            bhdr.axes_flags, bhdr.num_axes_flags,
+                            n_flg_items, bdf_num_spw, total_bdf_chan, flg_cross_npol,
+                            bl, sl->bdf_sw, flat_ch, fp1);
+                        size_t fidx2 = bdf_flat_index(
+                            bhdr.axes_flags, bhdr.num_axes_flags,
+                            n_flg_items, bdf_num_spw, total_bdf_chan, flg_cross_npol,
+                            bl, sl->bdf_sw, flat_ch, fp2);
+                        if ((fidx1 < integ.flags_num && integ.flags[fidx1] != 0) ||
+                            (fidx2 < integ.flags_num && integ.flags[fidx2] != 0)) {
+                          good = 0;
+                        }
+                      } else if (flg_has_ant) {
+                        int r1 = 0, r2 = 0;
+                        if (flg_has_pol) {
+                          if (flg_ant_npol == 2) {
+                            stokes_receptors(st, &r1, &r2);
+                          } else {
+                            r1 = r2 = (p < flg_ant_npol) ? p : 0;
+                          }
+                        }
+                        size_t fidx1 = bdf_flat_index(
+                            bhdr.axes_flags, bhdr.num_axes_flags,
+                            cd_nant, bdf_num_spw, total_bdf_chan, flg_ant_npol,
+                            i1, sl->bdf_sw, flat_ch, r1);
+                        size_t fidx2 = bdf_flat_index(
+                            bhdr.axes_flags, bhdr.num_axes_flags,
+                            cd_nant, bdf_num_spw, total_bdf_chan, flg_ant_npol,
+                            i2, sl->bdf_sw, flat_ch, r2);
+                        if ((fidx1 < integ.flags_num && integ.flags[fidx1] != 0) ||
+                            (fidx2 < integ.flags_num && integ.flags[fidx2] != 0)) {
+                          good = 0;
+                        }
+                      }
+                    }
+                    /* Guard against NaN/Inf visibilities */
+                    if (!isfinite(vis_buf[2 * out_ch]) || !isfinite(vis_buf[2 * out_ch + 1])) {
+                      vis_buf[2 * out_ch] = 0.0f;
+                      vis_buf[2 * out_ch + 1] = 0.0f;
+                      good = 0;
+                    }
+                    flg_buf[out_ch] = good;
                   }
-                  /* Guard against NaN/Inf visibilities */
-                  if (!isfinite(vis_buf[2 * out_ch]) || !isfinite(vis_buf[2 * out_ch + 1])) {
-                    vis_buf[2 * out_ch] = 0.0f;
-                    vis_buf[2 * out_ch + 1] = 0.0f;
-                    good = 0;
-                  }
-                  flg_buf[out_ch] = good;
                 }
               }
+              uvwrite_c(tno, preamble, vis_buf, flg_buf, total_chan);
+              total_records++;
             }
-            uvwrite_c(tno, preamble, vis_buf, flg_buf, total_chan);
-            total_records++;
           }
         }
       }
 
       /* Autocorrelations if enabled and autoData present */
       if (!noauto && integ.auto_data != NULL && integ.auto_num_floats > 0) {
-        int auto_npol = (bhdr.num_spw > 0 && bhdr.spws[0].num_sd_pol > 0)
-                            ? bhdr.spws[0].num_sd_pol : 2;
-        if (auto_npol > npol) auto_npol = npol;
+        int auto_npol = auto_npol_hdr;
         for (int a = 0; a < cd_nant; a++) {
           double preamble[5] = {
               0.0, 0.0, 0.0, jd, (double)(256 * cd_miriad_ant[a] + cd_miriad_ant[a])};
           uvputvri_c(tno, "npol", &auto_npol, 1);
           for (int p = 0; p < auto_npol; p++) {
-            int polcode = stokes_to_miriad_pol(pol_tbl->corrType[p]);
+            StokesParameter st = (bhdr.num_spw > 0 && p < bhdr.spws[0].num_sd_pol)
+                                     ? bhdr.spws[0].sd_pol_products[p]
+                                     : pol_tbl->corrType[p];
+            int polcode = stokes_to_miriad_pol(st);
             uvputvri_c(tno, "pol", &polcode, 1);
             int out_ch = 0;
             for (int w = 0; w < nspect; w++) {
@@ -886,17 +1159,54 @@ int main(int argc, char *argv[]) {
                   int flat_ch = sl->chan_offset_in_bdf + ch;
                   size_t eidx = bdf_flat_index(
                       bhdr.axes_auto, bhdr.num_axes_auto,
-                      cd_nant, total_bdf_chan, auto_npol,
-                      a, flat_ch, p, true);
+                      cd_nant, bdf_num_spw, total_bdf_chan, auto_npol,
+                      a, sl->bdf_sw, flat_ch, p);
+                  int good = 0;
                   if (eidx < integ.auto_num_floats && isfinite(integ.auto_data[eidx])) {
                     vis_buf[2 * out_ch] = integ.auto_data[eidx];
                     vis_buf[2 * out_ch + 1] = 0.0f;
-                    flg_buf[out_ch] = 1;
+                    good = 1;
                   } else {
                     vis_buf[2 * out_ch] = 0.0f;
                     vis_buf[2 * out_ch + 1] = 0.0f;
-                    flg_buf[out_ch] = 0;
                   }
+                  if (good && integ.flags != NULL && integ.flags_num > 0 && flg_has_ant) {
+                    if (flg_has_bal && flg_ant_npol != flg_cross_npol) {
+                      /* Heterogeneous ALMA BAL+ANT flags: BAL block precedes ANT block */
+                      size_t bal_offset = (size_t)n_bl * (size_t)flg_freq_slots * (size_t)flg_cross_npol;
+                      size_t fidx = bal_offset + bdf_flat_index(
+                          bhdr.axes_flags, bhdr.num_axes_flags,
+                          cd_nant, bdf_num_spw, total_bdf_chan, flg_ant_npol,
+                          a, sl->bdf_sw, flat_ch, flg_has_pol ? p : 0);
+                      if (fidx < integ.flags_num && integ.flags[fidx] != 0) {
+                        good = 0;
+                      }
+                    } else {
+                      int n_flg_items = flg_has_bal ? (n_bl + cd_nant) : cd_nant;
+                      int item_idx = flg_has_bal ? (n_bl + a) : a;
+                      int r1 = 0, r2 = 0;
+                      if (flg_has_pol) {
+                        if (flg_ant_npol == 2) {
+                          stokes_receptors(st, &r1, &r2);
+                        } else {
+                          r1 = r2 = (p < flg_ant_npol) ? p : 0;
+                        }
+                      }
+                      size_t fidx1 = bdf_flat_index(
+                          bhdr.axes_flags, bhdr.num_axes_flags,
+                          n_flg_items, bdf_num_spw, total_bdf_chan, flg_ant_npol,
+                          item_idx, sl->bdf_sw, flat_ch, r1);
+                      size_t fidx2 = bdf_flat_index(
+                          bhdr.axes_flags, bhdr.num_axes_flags,
+                          n_flg_items, bdf_num_spw, total_bdf_chan, flg_ant_npol,
+                          item_idx, sl->bdf_sw, flat_ch, r2);
+                      if ((fidx1 < integ.flags_num && integ.flags[fidx1] != 0) ||
+                          (fidx2 < integ.flags_num && integ.flags[fidx2] != 0)) {
+                        good = 0;
+                      }
+                    }
+                  }
+                  flg_buf[out_ch] = good;
                 }
               }
             }

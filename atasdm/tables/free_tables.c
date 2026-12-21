@@ -132,8 +132,10 @@ void free_DataDescriptionTable(DataDescriptionTable **head) {
 void free_ExecBlockTable_row(ExecBlockTable *row) {
   int i;
   // Free the strings that we allocated.
-  for (i = 0; i < row->numObservingLog; i++) {
-    FREE(row->observingLog[i]);
+  if (row->observingLog != NULL) {
+    for (i = 0; i < row->numObservingLog; i++) {
+      FREE(row->observingLog[i]);
+    }
   }
   FREE(row->observingLog);
 
@@ -160,13 +162,13 @@ void free_FeedTable_row(FeedTable *row) {
   int i, j;
   for (i = 0; i < row->numAntennas; i++) {
     for (j = 0; j < row->numReceptor; j++) {
-      FREE(row->beamOffset[i][j]);
-      FREE(row->focusReference[i][j]);
-      FREE(row->polResponse[i][j]);
+      if (row->beamOffset != NULL && row->beamOffset[i] != NULL) FREE(row->beamOffset[i][j]);
+      if (row->focusReference != NULL && row->focusReference[i] != NULL) FREE(row->focusReference[i][j]);
+      if (row->polResponse != NULL && row->polResponse[i] != NULL) FREE(row->polResponse[i][j]);
     }
-    FREE(row->beamOffset[i]);
-    FREE(row->focusReference[i]);
-    FREE(row->polResponse[i]);
+    if (row->beamOffset != NULL) FREE(row->beamOffset[i]);
+    if (row->focusReference != NULL) FREE(row->focusReference[i]);
+    if (row->polResponse != NULL) FREE(row->polResponse[i]);
   }
   FREE(row->beamOffset);
   FREE(row->focusReference);
@@ -195,9 +197,9 @@ void free_FeedTable(FeedTable **head) {
 void free_FieldTable_row(FieldTable *row) {
   int i;
   for (i = 0; i < row->numPoly; i++) {
-    FREE(row->delayDir[i]);
-    FREE(row->phaseDir[i]);
-    FREE(row->referenceDir[i]);
+    if (row->delayDir != NULL) FREE(row->delayDir[i]);
+    if (row->phaseDir != NULL) FREE(row->phaseDir[i]);
+    if (row->referenceDir != NULL) FREE(row->referenceDir[i]);
   }
   FREE(row->delayDir);
   FREE(row->phaseDir);
@@ -222,8 +224,10 @@ void free_FieldTable(FieldTable **head) {
 
 void free_FlagTable_row(FlagTable *row) {
   int i;
-  for (i = 0; i < row->numChan; i++) {
-    FREE(row->channel[i]);
+  if (row->channel != NULL) {
+    for (i = 0; i < row->numChan; i++) {
+      FREE(row->channel[i]);
+    }
   }
   FREE(row->antennaId);
   FREE(row->polarizationType);
@@ -271,8 +275,10 @@ void free_MainTable(MainTable **head) {
 
 void free_PolarizationTable_row(PolarizationTable *row) {
   int i;
-  for (i = 0; i < row->numCorr; i++) {
-    FREE(row->corrProduct[i]);
+  if (row->corrProduct != NULL) {
+    for (i = 0; i < row->numCorr; i++) {
+      FREE(row->corrProduct[i]);
+    }
   }
   FREE(row->corrType);
   FREE(row->corrProduct);
@@ -339,18 +345,24 @@ void free_SBSummaryTable_row(SBSummaryTable *row) {
 
   int i;
   // Free the strings that we allocated.
-  for (i = 0; i < row->numObservingMode; i++) {
-    FREE(row->observingMode[i]);
+  if (row->observingMode != NULL) {
+    for (i = 0; i < row->numObservingMode; i++) {
+      FREE(row->observingMode[i]);
+    }
   }
   FREE(row->observingMode);
 
-  for (i = 0; i < row->numScienceGoal; i++) {
-    FREE(row->scienceGoal[i]);
+  if (row->scienceGoal != NULL) {
+    for (i = 0; i < row->numScienceGoal; i++) {
+      FREE(row->scienceGoal[i]);
+    }
   }
   FREE(row->scienceGoal);
 
-  for (i = 0; i < row->numWeatherConstraint; i++) {
-    FREE(row->weatherConstraint[i]);
+  if (row->weatherConstraint != NULL) {
+    for (i = 0; i < row->numWeatherConstraint; i++) {
+      FREE(row->weatherConstraint[i]);
+    }
   }
   FREE(row->weatherConstraint);
 
@@ -374,8 +386,10 @@ void free_SBSummaryTable(SBSummaryTable **head) {
 
 void free_ScanTable_row(ScanTable *row) {
   int i;
-  for (i = 0; i < row->numField; i++) {
-    FREE(row->fieldName[i]);
+  if (row->fieldName != NULL) {
+    for (i = 0; i < row->numField; i++) {
+      FREE(row->fieldName[i]);
+    }
   }
   FREE(row->scanIntent);
   FREE(row->calDataType);
@@ -516,8 +530,8 @@ void free_SubscanTable_row(SubscanTable *row) {
   // Free the memory that we allocated.
   int i;
   for (i = 0; i < row->num_configuration_descriptions; i++) {
-    FREE(row->datafile_entity_id[i]);
-    FREE(row->cached_binary_components[i]);
+    if (row->datafile_entity_id != NULL) FREE(row->datafile_entity_id[i]);
+    if (row->cached_binary_components != NULL) FREE(row->cached_binary_components[i]);
   }
   FREE(row->datafile_entity_id);
   FREE(row->datafile);
@@ -544,8 +558,10 @@ void free_SubscanTable(SubscanTable **head) {
 
 void free_SwitchCycleTable_row(SwitchCycleTable *row) {
   int i;
-  for (i = 0; i < row->numStep; i++) {
-    FREE(row->dirOffsetArray[i]);
+  if (row->dirOffsetArray != NULL) {
+    for (i = 0; i < row->numStep; i++) {
+      FREE(row->dirOffsetArray[i]);
+    }
   }
   FREE(row->dirOffsetArray);
   FREE(row->weightArray);
