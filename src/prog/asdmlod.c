@@ -784,10 +784,30 @@ int main(int argc, char *argv[]) {
       double start_hz = (sw->chanFreqArray != NULL) ? sw->chanFreqArray[0] : sw->chanFreqStart;
       if (start_hz == 0.0) start_hz = sw->refFreq;
 
+      if (d >= bhdr.num_spw || d >= MAX_BDF_SPW) {
+        char errmsg[2048];
+        snprintf(errmsg, sizeof(errmsg),
+                 "Selected spectral window %d (SpectralWindow_%d) has no matching window "
+                 "in BDF '%s' of ASDM dataset '%s' (BDF has %d spectral window(s)).",
+                 d + 1, sw->spectralWindowId.id, mrow->dataUID.entity_uid,
+                 in_paths[in_idx], bhdr.num_spw);
+        bug_c('f', errmsg);
+      }
+      if (bhdr.spws[d].num_spectral_point != (unsigned long)nc) {
+        char errmsg[2048];
+        snprintf(errmsg, sizeof(errmsg),
+                 "Selected spectral window %d (SpectralWindow_%d) has %d channels in XML "
+                 "but %lu channels in BDF '%s' of ASDM dataset '%s'.",
+                 d + 1, sw->spectralWindowId.id, nc,
+                 bhdr.spws[d].num_spectral_point, mrow->dataUID.entity_uid,
+                 in_paths[in_idx]);
+        bug_c('f', errmsg);
+      }
+
       slices[n_slices].bdf_sw = d;
       slices[n_slices].sw_id = sw->spectralWindowId.id;
       slices[n_slices].nchan = nc;
-      slices[n_slices].chan_offset_in_bdf = (d < bhdr.num_spw) ? bdf_chan_offsets[d] : 0;
+      slices[n_slices].chan_offset_in_bdf = bdf_chan_offsets[d];
       slices[n_slices].start_hz = start_hz;
       slices[n_slices].step_hz = step_hz;
       slices[n_slices].ref_hz = sw->refFreq;
@@ -933,6 +953,7 @@ int main(int argc, char *argv[]) {
     int *flg_buf = (int *)malloc((size_t)total_chan * sizeof(int));
 
     BdfIntegration integ;
+    asdm_init_error(&err);
     while (bdf_reader_next_integration(br, &integ, &err)) {
       double mjd = (double)integ.mid_time / 86400.0e9;
       double jd = mjd + 2400000.5;
@@ -991,13 +1012,21 @@ int main(int argc, char *argv[]) {
       }
 
       /* SysCal Tsys matched by antenna, spectral window, and integration time;
-       * falls back to nominal 30 K when no matching row exists. */
-      if (!notsys) {
+       * indexed by Miriad antenna number (1..nants) with stride nants per window.
+       * Present antennas fall back to nominal 30 K when no matching row exists;
+       * unpopulated antenna slots remain 0 K. */
+      if (!notsys && nants > 0) {
         float tsys_arr[MAX_ANT * MAXWIN];
         float xtsys_arr[MAX_ANT * MAXWIN];
         float ytsys_arr[MAX_ANT * MAXWIN];
+        int n_tsys = nspect * nants;
+        memset(tsys_arr, 0, (size_t)n_tsys * sizeof(float));
+        memset(xtsys_arr, 0, (size_t)n_tsys * sizeof(float));
+        memset(ytsys_arr, 0, (size_t)n_tsys * sizeof(float));
         for (int w = 0; w < nspect; w++) {
           for (int a = 0; a < cd_nant; a++) {
+            int mnum = cd_miriad_ant[a];
+            if (mnum < 1 || mnum > nants || mnum > MAX_ANT) continue;
             double sum_tx = 0.0, sum_ty = 0.0;
             int weight_sum = 0;
             for (int si = 0; si < wins[w].n_slices; si++) {
@@ -1013,14 +1042,15 @@ int main(int argc, char *argv[]) {
             }
             float tx = (weight_sum > 0) ? (float)(sum_tx / weight_sum) : 30.0f;
             float ty = (weight_sum > 0) ? (float)(sum_ty / weight_sum) : 30.0f;
-            xtsys_arr[w * cd_nant + a] = tx;
-            ytsys_arr[w * cd_nant + a] = ty;
-            tsys_arr[w * cd_nant + a] = sqrtf(fmaxf(tx * ty, 0.0f));
+            int idx = w * nants + (mnum - 1);
+            xtsys_arr[idx] = tx;
+            ytsys_arr[idx] = ty;
+            tsys_arr[idx] = sqrtf(fmaxf(tx * ty, 0.0f));
           }
         }
-        uvputvrr_c(tno, "xtsys", xtsys_arr, nspect * cd_nant);
-        uvputvrr_c(tno, "ytsys", ytsys_arr, nspect * cd_nant);
-        uvputvrr_c(tno, "systemp", tsys_arr, nspect * cd_nant);
+        uvputvrr_c(tno, "xtsys", xtsys_arr, n_tsys);
+        uvputvrr_c(tno, "ytsys", ytsys_arr, n_tsys);
+        uvputvrr_c(tno, "systemp", tsys_arr, n_tsys);
       }
 
       /* Cross-correlations: skip when BDF has no cross-data payload */
@@ -1217,6 +1247,15 @@ int main(int argc, char *argv[]) {
       }
 
       bdf_integration_free(&integ);
+    }
+
+    if (err.errorcode != ASDMLIB_ERROR_NO_ERROR) {
+      char errmsg[2048];
+      snprintf(errmsg, sizeof(errmsg),
+               "Failed reading BDF '%s' in ASDM dataset '%s': %s.",
+               mrow->dataUID.entity_uid, in_paths[in_idx],
+               asdm_error_string(&err));
+      bug_c('f', errmsg);
     }
 
     free(wins);

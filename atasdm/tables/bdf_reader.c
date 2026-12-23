@@ -428,7 +428,7 @@ BdfReader *bdf_reader_open(DataSet *dataset, const char *data_uid_entity_id,
 
 bool bdf_reader_next_integration(BdfReader *reader, BdfIntegration *integ_out,
                                  asdmlib_err *error) {
-  (void)error;
+  asdm_init_error(error);
   if ((reader == NULL) || (reader->fp == NULL) || reader->eof_reached) {
     return false;
   }
@@ -468,59 +468,132 @@ bool bdf_reader_next_integration(BdfReader *reader, BdfIntegration *integ_out,
     if (strstr(loc, "crossData.bin") != NULL) {
       size_t n = reader->header.cross_data_size;
       if (n > 0) {
-        integ_out->cross_num_floats = n;
         integ_out->cross_data = (float *)malloc(n * sizeof(float));
+        if (integ_out->cross_data == NULL) {
+          bdf_integration_free(integ_out);
+          ASDMLIB_SETERROR(error, ASDMLIB_ERROR_BLOB_READ_FAIL);
+          reader->eof_reached = true;
+          return false;
+        }
+        size_t got = 0;
         if (reader->header.cross_data_type == CROSSDATATYPES_SCALED_SHORT) {
           short *tmp = (short *)malloc(n * sizeof(short));
-          size_t got = fread(tmp, sizeof(short), n, reader->fp);
+          if (tmp == NULL) {
+            bdf_integration_free(integ_out);
+            ASDMLIB_SETERROR(error, ASDMLIB_ERROR_BLOB_READ_FAIL);
+            reader->eof_reached = true;
+            return false;
+          }
+          got = fread(tmp, sizeof(short), n, reader->fp);
           for (size_t i = 0; i < got; i++) integ_out->cross_data[i] = (float)tmp[i];
           free(tmp);
         } else if (reader->header.cross_data_type == CROSSDATATYPES_SCALED_LONG) {
           int *tmp = (int *)malloc(n * sizeof(int));
-          size_t got = fread(tmp, sizeof(int), n, reader->fp);
+          if (tmp == NULL) {
+            bdf_integration_free(integ_out);
+            ASDMLIB_SETERROR(error, ASDMLIB_ERROR_BLOB_READ_FAIL);
+            reader->eof_reached = true;
+            return false;
+          }
+          got = fread(tmp, sizeof(int), n, reader->fp);
           for (size_t i = 0; i < got; i++) integ_out->cross_data[i] = (float)tmp[i];
           free(tmp);
         } else {
-          size_t got = fread(integ_out->cross_data, sizeof(float), n, reader->fp);
-          (void)got;
+          got = fread(integ_out->cross_data, sizeof(float), n, reader->fp);
         }
+        if (got != n) {
+          bdf_integration_free(integ_out);
+          ASDMLIB_SETERROR(error, ASDMLIB_ERROR_BLOB_READ_FAIL);
+          reader->eof_reached = true;
+          return false;
+        }
+        integ_out->cross_num_floats = got;
       }
     } else if (strstr(loc, "autoData.bin") != NULL) {
       size_t n = reader->header.auto_data_size;
       if (n > 0) {
-        integ_out->auto_num_floats = n;
         integ_out->auto_data = (float *)malloc(n * sizeof(float));
+        if (integ_out->auto_data == NULL) {
+          bdf_integration_free(integ_out);
+          ASDMLIB_SETERROR(error, ASDMLIB_ERROR_BLOB_READ_FAIL);
+          reader->eof_reached = true;
+          return false;
+        }
         size_t got = fread(integ_out->auto_data, sizeof(float), n, reader->fp);
-        (void)got;
+        if (got != n) {
+          bdf_integration_free(integ_out);
+          ASDMLIB_SETERROR(error, ASDMLIB_ERROR_BLOB_READ_FAIL);
+          reader->eof_reached = true;
+          return false;
+        }
+        integ_out->auto_num_floats = got;
       }
     } else if (strstr(loc, "zeroLags.bin") != NULL) {
       size_t n = reader->header.zero_lags_size;
       if (n > 0) {
-        fseek(reader->fp, (long)(n * sizeof(float)), SEEK_CUR);
+        if (fseek(reader->fp, (long)(n * sizeof(float)), SEEK_CUR) != 0) {
+          bdf_integration_free(integ_out);
+          ASDMLIB_SETERROR(error, ASDMLIB_ERROR_BLOB_READ_FAIL);
+          reader->eof_reached = true;
+          return false;
+        }
       }
     } else if (strstr(loc, "flags.bin") != NULL) {
       size_t n = reader->header.flags_size;
       if (n > 0) {
-        integ_out->flags_num = n;
         integ_out->flags = (int32_t *)malloc(n * sizeof(int32_t));
+        if (integ_out->flags == NULL) {
+          bdf_integration_free(integ_out);
+          ASDMLIB_SETERROR(error, ASDMLIB_ERROR_BLOB_READ_FAIL);
+          reader->eof_reached = true;
+          return false;
+        }
         size_t got = fread(integ_out->flags, sizeof(int32_t), n, reader->fp);
-        (void)got;
+        if (got != n) {
+          bdf_integration_free(integ_out);
+          ASDMLIB_SETERROR(error, ASDMLIB_ERROR_BLOB_READ_FAIL);
+          reader->eof_reached = true;
+          return false;
+        }
+        integ_out->flags_num = got;
       }
     } else if (strstr(loc, "actualTimes.bin") != NULL) {
       size_t n = reader->header.actual_times_size;
       if (n > 0) {
-        integ_out->actual_times_num = n;
         integ_out->actual_times = (ArrayTime *)malloc(n * sizeof(ArrayTime));
+        if (integ_out->actual_times == NULL) {
+          bdf_integration_free(integ_out);
+          ASDMLIB_SETERROR(error, ASDMLIB_ERROR_BLOB_READ_FAIL);
+          reader->eof_reached = true;
+          return false;
+        }
         size_t got = fread(integ_out->actual_times, sizeof(ArrayTime), n, reader->fp);
-        (void)got;
+        if (got != n) {
+          bdf_integration_free(integ_out);
+          ASDMLIB_SETERROR(error, ASDMLIB_ERROR_BLOB_READ_FAIL);
+          reader->eof_reached = true;
+          return false;
+        }
+        integ_out->actual_times_num = got;
       }
     } else if (strstr(loc, "actualDurations.bin") != NULL) {
       size_t n = reader->header.actual_durations_size;
       if (n > 0) {
-        integ_out->actual_durations_num = n;
         integ_out->actual_durations = (ArrayTime *)malloc(n * sizeof(ArrayTime));
+        if (integ_out->actual_durations == NULL) {
+          bdf_integration_free(integ_out);
+          ASDMLIB_SETERROR(error, ASDMLIB_ERROR_BLOB_READ_FAIL);
+          reader->eof_reached = true;
+          return false;
+        }
         size_t got = fread(integ_out->actual_durations, sizeof(ArrayTime), n, reader->fp);
-        (void)got;
+        if (got != n) {
+          bdf_integration_free(integ_out);
+          ASDMLIB_SETERROR(error, ASDMLIB_ERROR_BLOB_READ_FAIL);
+          reader->eof_reached = true;
+          return false;
+        }
+        integ_out->actual_durations_num = got;
       }
     }
 

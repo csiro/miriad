@@ -158,7 +158,9 @@
   DO(68, ASDMLIB_ERROR_BLOB_WRITE_FAIL,					\
      "A write to the BLOB did not succeed")				\
   DO(69, ASDMLIB_ERROR_UNALLOCATED_DATA_TARGET, "Data target is NULL")		\
-  DO(70, ASDMLIB_GENERIC_ERROR, "Something bad happened")
+  DO(70, ASDMLIB_ERROR_BLOB_READ_FAIL,					\
+     "A read from the BLOB did not succeed (truncated or I/O error)")	\
+  DO(71, ASDMLIB_GENERIC_ERROR, "Something bad happened")
 
 /*!
  * \brief Our X macro to create enumeration definitions
