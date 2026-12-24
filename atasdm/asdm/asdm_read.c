@@ -19,6 +19,7 @@
 #include "tables/execblock.h"
 #include "tables/feed.h"
 #include "tables/field.h"
+#include "tables/flag.h"
 #include "tables/main.h"
 #include "tables/polarization.h"
 #include "tables/processor.h"
@@ -161,6 +162,7 @@ void dataset_close(int dataset_fd, asdmlib_err *error) {
   free_ExecBlockTable(&datasets[dataset_fd]->asdm.execblock_table_head);
   free_FeedTable(&datasets[dataset_fd]->asdm.feed_table_head);
   free_FieldTable(&datasets[dataset_fd]->asdm.field_table_head);
+  free_FlagTable(&datasets[dataset_fd]->asdm.flag_table_head);
   free_MainTable(&datasets[dataset_fd]->asdm.main_table_head);
   free_PolarizationTable(&datasets[dataset_fd]->asdm.polarization_table_head);
   free_ProcessorTable(&datasets[dataset_fd]->asdm.processor_table_head);

@@ -728,9 +728,18 @@ int main(int argc, char *argv[]) {
 
     /* Map ConfigDescription antennas to our ant_xyz indices and Miriad antenna numbers */
     int cd_nant = cd->numAntenna;
+    if (cd_nant < 0 || cd_nant > MAX_ANT) {
+      char errmsg[2048];
+      snprintf(errmsg, sizeof(errmsg),
+               "ConfigDescription_%d in ASDM dataset '%s' (BDF '%s') has %d antennas "
+               "(maximum supported is %d).",
+               mrow->configDescriptionId.id, in_paths[in_idx],
+               mrow->dataUID.entity_uid, cd_nant, MAX_ANT);
+      bug_c('f', errmsg);
+    }
     int cd_ant_idx[MAX_ANT];
     int cd_miriad_ant[MAX_ANT];
-    for (int i = 0; i < cd_nant && i < MAX_ANT; i++) {
+    for (int i = 0; i < cd_nant; i++) {
       cd_ant_idx[i] = i;
       cd_miriad_ant[i] = cd->antennaId[i].id + 1;
       for (int j = 0; j < n_ant_rows; j++) {
@@ -993,10 +1002,20 @@ int main(int argc, char *argv[]) {
       uvputvrd_c(tno, "antel", &antel_deg, 1);
       uvputvrr_c(tno, "veldop", &veldop_int_f, 1);
 
-      /* Weather if available */
+      /* Weather if available (timeInterval.start is midpoint, matching atasdm/ALMA) */
       for (WeatherTable *w = ds->asdm.weather_table_head; w != NULL; w = w->next) {
-        if (integ.mid_time >= w->timeInterval.start &&
-            integ.mid_time <= w->timeInterval.start + (ArrayTime)w->timeInterval.duration) {
+        ArrayTime wt0 = w->timeInterval.start;
+        Interval wdur = w->timeInterval.duration;
+        bool match = false;
+        if (wdur > 0) {
+          ArrayTime half = (ArrayTime)wdur / 2;
+          ArrayTime lo = (wt0 > half) ? (wt0 - half) : 0;
+          ArrayTime hi = wt0 + ((ArrayTime)wdur - half);
+          match = (integ.mid_time >= lo && integ.mid_time <= hi);
+        } else {
+          match = (integ.mid_time == wt0);
+        }
+        if (match) {
           float airtemp = (float)(w->temperature - 273.15);
           float pressmb = (float)(w->pressure / 100.0);
           float relhumid = (float)w->relHumidity;

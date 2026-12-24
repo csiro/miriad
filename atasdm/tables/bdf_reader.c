@@ -176,9 +176,7 @@ static bool read_mime_headers(FILE *fp, MimePartHeaders *hdr, bool *saw_boundary
   memset(hdr, 0, sizeof(*hdr));
   if (saw_boundary) *saw_boundary = false;
   char line[1024];
-  bool got_any = false;
   while (fgets(line, sizeof(line), fp) != NULL) {
-    got_any = true;
     trim_crlf(line);
     if (line[0] == '\0') {
       return true;
@@ -196,7 +194,7 @@ static bool read_mime_headers(FILE *fp, MimePartHeaders *hdr, bool *saw_boundary
       strncpy(hdr->content_location, v, sizeof(hdr->content_location) - 1);
     }
   }
-  return got_any;
+  return false;
 }
 
 static xmlNodePtr xml_find_child(xmlNodePtr p, const char *name) {
@@ -644,6 +642,20 @@ bool bdf_reader_next_integration(BdfReader *reader, BdfIntegration *integ_out,
     if (b2_status == BOUNDARY_END) {
       break;
     }
+  }
+
+  /* Reject integrations missing binary payloads that sdmDataHeader.xml declared */
+  if ((reader->header.flags_size > 0 && integ_out->flags == NULL) ||
+      (reader->header.cross_data_size > 0 &&
+       reader->header.correlation_mode != CORRELATIONMODE_AUTO_ONLY &&
+       integ_out->cross_data == NULL) ||
+      (reader->header.auto_data_size > 0 &&
+       reader->header.correlation_mode != CORRELATIONMODE_CROSS_ONLY &&
+       integ_out->auto_data == NULL)) {
+    bdf_integration_free(integ_out);
+    ASDMLIB_SETERROR(error, ASDMLIB_ERROR_BLOB_READ_FAIL);
+    reader->eof_reached = true;
+    return false;
   }
 
   /* Advance outer boundary1 to position at start of next integration or clean closing boundary */
