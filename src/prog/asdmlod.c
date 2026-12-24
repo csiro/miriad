@@ -870,18 +870,24 @@ int main(int argc, char *argv[]) {
       total_bdf_chan += (int)bhdr.spws[s].num_spectral_point;
     }
 
-    /* Collect selected SPW slices */
-    SelectedSpwSlice slices[MAX_BDF_SPW];
-    int n_slices = 0;
-    PolarizationTable *pol_tbl = NULL;
+    /* Deduplicate DataDescription entries by spectralWindowId: BIGCAT/atasdm
+     * writes separate cross-pol and auto-pol DataDescription rows for the same
+     * spectral window. Preserve first-seen order and prefer the entry with more
+     * polarization products (typically cross-pol). */
+    struct {
+      DataDescriptionTable *dd;
+      SpectralWindowTable *sw;
+      PolarizationTable *pol;
+    } unique_sw[MAX_BDF_SPW];
+    int n_unique_sw = 0;
 
-    for (int d = 0; d < cd->numDataDescription && n_slices < MAX_BDF_SPW; d++) {
-      DataDescriptionTable *dd = find_datadesc(ds, cd->dataDescriptionId[d].id);
+    for (int dd_i = 0; dd_i < cd->numDataDescription; dd_i++) {
+      DataDescriptionTable *dd = find_datadesc(ds, cd->dataDescriptionId[dd_i].id);
       if (dd == NULL) {
         char errmsg[2048];
         snprintf(errmsg, sizeof(errmsg),
                  "Missing DataDescription_%d referenced in ASDM dataset '%s' (BDF '%s').",
-                 cd->dataDescriptionId[d].id, in_paths[in_idx],
+                 cd->dataDescriptionId[dd_i].id, in_paths[in_idx],
                  mrow->dataUID.entity_uid);
         bug_c('f', errmsg);
       }
@@ -904,6 +910,36 @@ int main(int argc, char *argv[]) {
                  mrow->dataUID.entity_uid);
         bug_c('f', errmsg);
       }
+
+      int existing = -1;
+      for (int u = 0; u < n_unique_sw; u++) {
+        if (unique_sw[u].sw->spectralWindowId.id == sw->spectralWindowId.id) {
+          existing = u;
+          break;
+        }
+      }
+      if (existing >= 0) {
+        if (dd_pol->numCorr > unique_sw[existing].pol->numCorr) {
+          unique_sw[existing].dd = dd;
+          unique_sw[existing].sw = sw;
+          unique_sw[existing].pol = dd_pol;
+        }
+      } else if (n_unique_sw < MAX_BDF_SPW) {
+        unique_sw[n_unique_sw].dd = dd;
+        unique_sw[n_unique_sw].sw = sw;
+        unique_sw[n_unique_sw].pol = dd_pol;
+        n_unique_sw++;
+      }
+    }
+
+    /* Collect selected SPW slices */
+    SelectedSpwSlice slices[MAX_BDF_SPW];
+    int n_slices = 0;
+    PolarizationTable *pol_tbl = NULL;
+
+    for (int d = 0; d < n_unique_sw && n_slices < MAX_BDF_SPW; d++) {
+      SpectralWindowTable *sw = unique_sw[d].sw;
+      PolarizationTable *dd_pol = unique_sw[d].pol;
 
       bool is_zoom = (strstr(sw->name, "zoom") != NULL || strstr(sw->name, "ZOOM") != NULL);
       if (nozoom && is_zoom) continue;
@@ -1083,7 +1119,7 @@ int main(int argc, char *argv[]) {
     int npol = pol_tbl->numCorr;
     if (npol > MAX_POL) npol = MAX_POL;
     int n_bl = (cd_nant * (cd_nant - 1)) / 2;
-    int bdf_num_spw = (bhdr.num_spw > 0) ? bhdr.num_spw : cd->numDataDescription;
+    int bdf_num_spw = (bhdr.num_spw > 0) ? bhdr.num_spw : n_unique_sw;
 
     bool flg_has_bal = axes_has_axis(bhdr.axes_flags, bhdr.num_axes_flags, AXISNAME_BAL) ||
                        axes_has_axis(bhdr.axes_flags, bhdr.num_axes_flags, AXISNAME_BALANT);
@@ -1143,8 +1179,9 @@ int main(int argc, char *argv[]) {
       double lst = fmod(gast + lon_d, 2.0 * M_PI);
       if (lst < 0.0) lst += 2.0 * M_PI;
       double local_ha = lst - obsra;
-      float chi_f = (float)atan2(sin(local_ha),
-                                 tan(lat_d) * cos(obsdec) - sin(obsdec) * cos(local_ha));
+      double parang = atan2(sin(local_ha),
+                            tan(lat_d) * cos(obsdec) - sin(obsdec) * cos(local_ha));
+      float chi_f = (float)(parang + (double)evector_f);
       double el_rad = asin(sin(lat_d) * sin(obsdec) +
                            cos(lat_d) * cos(obsdec) * cos(local_ha));
       double az_rad = atan2(-cos(obsdec) * sin(local_ha),
@@ -1253,9 +1290,9 @@ int main(int argc, char *argv[]) {
             int id1 = cd->antennaId[i1].id;
             int id2 = cd->antennaId[i2].id;
             bool swapped = (m1 > m2);
-            double bx = ant_xyz[a1][0] - ant_xyz[a2][0];
-            double by = ant_xyz[a1][1] - ant_xyz[a2][1];
-            double bz = ant_xyz[a1][2] - ant_xyz[a2][2];
+            double bx = ant_xyz[a2][0] - ant_xyz[a1][0];
+            double by = ant_xyz[a2][1] - ant_xyz[a1][1];
+            double bz = ant_xyz[a2][2] - ant_xyz[a1][2];
 
             double preamble[5];
             preamble[0] = ns_per_m * (bx * sha + by * cha);
