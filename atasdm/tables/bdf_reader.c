@@ -103,11 +103,19 @@ static int parse_stokes_list(const char *s, StokesParameter *out, int max_pols) 
   return count;
 }
 
+typedef enum {
+  BOUNDARY_NEXT = 0,
+  BOUNDARY_END,
+  BOUNDARY_EOF
+} BoundaryStatus;
+
 /* Read text lines from fp until a line starting with "--<boundary>".
- * Returns dynamically allocated buffer (NUL-terminated), sets *is_end=true if "--<boundary>--".
+ * Returns dynamically allocated buffer (NUL-terminated).
+ * If status_out is non-NULL, sets it to BOUNDARY_NEXT, BOUNDARY_END ("--<boundary>--"),
+ * or BOUNDARY_EOF if EOF was reached before any boundary line.
  */
-static char *read_until_boundary(FILE *fp, const char *boundary, bool *is_end) {
-  if (is_end) *is_end = false;
+static char *read_until_boundary(FILE *fp, const char *boundary, BoundaryStatus *status_out) {
+  BoundaryStatus status = BOUNDARY_EOF;
   size_t blen = strlen(boundary);
   size_t cap = 4096, len = 0;
   char *buf = (char *)malloc(cap);
@@ -117,7 +125,9 @@ static char *read_until_boundary(FILE *fp, const char *boundary, bool *is_end) {
     if ((line[0] == '-') && (line[1] == '-') &&
         (strncmp(line + 2, boundary, blen) == 0)) {
       if ((line[2 + blen] == '-') && (line[3 + blen] == '-')) {
-        if (is_end) *is_end = true;
+        status = BOUNDARY_END;
+      } else {
+        status = BOUNDARY_NEXT;
       }
       break;
     }
@@ -130,23 +140,27 @@ static char *read_until_boundary(FILE *fp, const char *boundary, bool *is_end) {
     len += l;
   }
   buf[len] = '\0';
+  if (status_out) *status_out = status;
   return buf;
 }
 
-/* Advance fp past the next "--<boundary>" line. Returns false on EOF or "--<boundary>--". */
-static bool skip_to_next_boundary(FILE *fp, const char *boundary) {
+/* Advance fp past the next "--<boundary>" line.
+ * Distinguishes BOUNDARY_NEXT ("--<boundary>"), BOUNDARY_END ("--<boundary>--"),
+ * and BOUNDARY_EOF (unexpected EOF before any boundary line).
+ */
+static BoundaryStatus skip_to_next_boundary(FILE *fp, const char *boundary) {
   size_t blen = strlen(boundary);
   char line[4096];
   while (fgets(line, sizeof(line), fp) != NULL) {
     if ((line[0] == '-') && (line[1] == '-') &&
         (strncmp(line + 2, boundary, blen) == 0)) {
       if ((line[2 + blen] == '-') && (line[3 + blen] == '-')) {
-        return false;
+        return BOUNDARY_END;
       }
-      return true;
+      return BOUNDARY_NEXT;
     }
   }
-  return false;
+  return BOUNDARY_EOF;
 }
 
 typedef struct {
@@ -403,7 +417,7 @@ BdfReader *bdf_reader_open(DataSet *dataset, const char *data_uid_entity_id,
   strncpy(reader->boundary1, outer_hdr.boundary, sizeof(reader->boundary1) - 1);
 
   /* Advance to Part 1 (sdmDataHeader.xml) */
-  if (!saw_b && !skip_to_next_boundary(fp, reader->boundary1)) {
+  if (!saw_b && skip_to_next_boundary(fp, reader->boundary1) != BOUNDARY_NEXT) {
     fclose(fp);
     FREE(reader);
     return NULL;
@@ -414,11 +428,17 @@ BdfReader *bdf_reader_open(DataSet *dataset, const char *data_uid_entity_id,
     FREE(reader);
     return NULL;
   }
-  bool is_end = false;
-  char *hdr_xml = read_until_boundary(fp, reader->boundary1, &is_end);
+  BoundaryStatus b1_status = BOUNDARY_EOF;
+  char *hdr_xml = read_until_boundary(fp, reader->boundary1, &b1_status);
+  if (b1_status == BOUNDARY_EOF) {
+    free(hdr_xml);
+    fclose(fp);
+    FREE(reader);
+    return NULL;
+  }
   parse_sdm_data_header(hdr_xml, &reader->header);
   free(hdr_xml);
-  reader->eof_reached = is_end;
+  reader->eof_reached = (b1_status == BOUNDARY_END);
 
   if (hdr_out != NULL) {
     *hdr_out = reader->header;
@@ -443,23 +463,40 @@ bool bdf_reader_next_integration(BdfReader *reader, BdfIntegration *integ_out,
   }
 
   const char *b2 = part_hdr.boundary;
-  if (!saw_b2 && !skip_to_next_boundary(reader->fp, b2)) {
-    reader->eof_reached = true;
-    return false;
+  if (!saw_b2) {
+    BoundaryStatus b2_start = skip_to_next_boundary(reader->fp, b2);
+    if (b2_start == BOUNDARY_EOF) {
+      ASDMLIB_SETERROR(error, ASDMLIB_ERROR_BLOB_READ_FAIL);
+      reader->eof_reached = true;
+      return false;
+    }
+    if (b2_start == BOUNDARY_END) {
+      reader->eof_reached = true;
+      return false;
+    }
   }
 
   while (true) {
     MimePartHeaders sub_hdr;
     if (!read_mime_headers(reader->fp, &sub_hdr, NULL)) {
-      break;
+      bdf_integration_free(integ_out);
+      ASDMLIB_SETERROR(error, ASDMLIB_ERROR_BLOB_READ_FAIL);
+      reader->eof_reached = true;
+      return false;
     }
 
     if (strstr(sub_hdr.content_type, "text/xml") != NULL) {
-      bool end2 = false;
-      char *sub_xml = read_until_boundary(reader->fp, b2, &end2);
+      BoundaryStatus b2_status = BOUNDARY_EOF;
+      char *sub_xml = read_until_boundary(reader->fp, b2, &b2_status);
       parse_subset_header(sub_xml, integ_out);
       free(sub_xml);
-      if (end2) break;
+      if (b2_status == BOUNDARY_EOF) {
+        bdf_integration_free(integ_out);
+        ASDMLIB_SETERROR(error, ASDMLIB_ERROR_BLOB_READ_FAIL);
+        reader->eof_reached = true;
+        return false;
+      }
+      if (b2_status == BOUNDARY_END) break;
       continue;
     }
 
@@ -597,13 +634,27 @@ bool bdf_reader_next_integration(BdfReader *reader, BdfIntegration *integ_out,
       }
     }
 
-    if (!skip_to_next_boundary(reader->fp, b2)) {
+    BoundaryStatus b2_status = skip_to_next_boundary(reader->fp, b2);
+    if (b2_status == BOUNDARY_EOF) {
+      bdf_integration_free(integ_out);
+      ASDMLIB_SETERROR(error, ASDMLIB_ERROR_BLOB_READ_FAIL);
+      reader->eof_reached = true;
+      return false;
+    }
+    if (b2_status == BOUNDARY_END) {
       break;
     }
   }
 
-  /* Advance outer boundary1 to position at start of next integration (or EOF) */
-  if (!skip_to_next_boundary(reader->fp, reader->boundary1)) {
+  /* Advance outer boundary1 to position at start of next integration or clean closing boundary */
+  BoundaryStatus b1_status = skip_to_next_boundary(reader->fp, reader->boundary1);
+  if (b1_status == BOUNDARY_EOF) {
+    bdf_integration_free(integ_out);
+    ASDMLIB_SETERROR(error, ASDMLIB_ERROR_BLOB_READ_FAIL);
+    reader->eof_reached = true;
+    return false;
+  }
+  if (b1_status == BOUNDARY_END) {
     reader->eof_reached = true;
   }
   return true;
