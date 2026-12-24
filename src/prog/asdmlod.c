@@ -500,9 +500,32 @@ static bool xml_flag_matches(const DataSet *ds, ArrayTime mid_time,
     if (ft->endTime > 0 && (mid_time < ft->startTime || mid_time > ft->endTime)) {
       continue;
     }
-    if (ft->numAntenna > 0 && ft->antennaId != NULL) {
-      bool ant_hit = false;
-      if (ft->numPairedAntenna > 0 && ft->pairedAntennaId != NULL) {
+    bool has_ant = (ft->numAntenna > 0 && ft->antennaId != NULL);
+    bool has_pair = (ft->numPairedAntenna > 0 && ft->pairedAntennaId != NULL);
+    bool has_pol = (ft->numPolarizationType > 0 && ft->polarizationType != NULL);
+    if (has_ant && !has_pair) {
+      bool a1_listed = false, a2_listed = false;
+      for (int i = 0; i < ft->numAntenna; i++) {
+        if (ft->antennaId[i].id == ant1_id) a1_listed = true;
+        if (ft->antennaId[i].id == ant2_id) a2_listed = true;
+      }
+      if (!a1_listed && !a2_listed) continue;
+      if (has_pol) {
+        bool p1_hit = false, p2_hit = false;
+        for (int i = 0; i < ft->numPolarizationType; i++) {
+          PolarizationType fp = ft->polarizationType[i];
+          if (fp == POLARIZATIONTYPE_BOTH || fp == p1 || p1 == POLARIZATIONTYPE_BOTH) {
+            p1_hit = true;
+          }
+          if (fp == POLARIZATIONTYPE_BOTH || fp == p2 || p2 == POLARIZATIONTYPE_BOTH) {
+            p2_hit = true;
+          }
+        }
+        if (!((a1_listed && p1_hit) || (a2_listed && p2_hit))) continue;
+      }
+    } else {
+      if (has_ant) {
+        bool ant_hit = false;
         for (int i = 0; i < ft->numAntenna && !ant_hit; i++) {
           int aid = ft->antennaId[i].id;
           for (int j = 0; j < ft->numPairedAntenna; j++) {
@@ -514,27 +537,20 @@ static bool xml_flag_matches(const DataSet *ds, ArrayTime mid_time,
             }
           }
         }
-      } else {
-        for (int i = 0; i < ft->numAntenna; i++) {
-          if (ft->antennaId[i].id == ant1_id || ft->antennaId[i].id == ant2_id) {
-            ant_hit = true;
+        if (!ant_hit) continue;
+      }
+      if (has_pol) {
+        bool pol_hit = false;
+        for (int i = 0; i < ft->numPolarizationType; i++) {
+          PolarizationType fp = ft->polarizationType[i];
+          if (fp == POLARIZATIONTYPE_BOTH || fp == p1 || fp == p2 ||
+              p1 == POLARIZATIONTYPE_BOTH) {
+            pol_hit = true;
             break;
           }
         }
+        if (!pol_hit) continue;
       }
-      if (!ant_hit) continue;
-    }
-    if (ft->numPolarizationType > 0 && ft->polarizationType != NULL) {
-      bool pol_hit = false;
-      for (int i = 0; i < ft->numPolarizationType; i++) {
-        PolarizationType fp = ft->polarizationType[i];
-        if (fp == POLARIZATIONTYPE_BOTH || fp == p1 || fp == p2 ||
-            p1 == POLARIZATIONTYPE_BOTH) {
-          pol_hit = true;
-          break;
-        }
-      }
-      if (!pol_hit) continue;
     }
     if (ft->numSpectralWindow > 0 && ft->spectralWindowId != NULL) {
       bool sw_hit = false;
@@ -841,14 +857,23 @@ int main(int argc, char *argv[]) {
     int cd_ant_idx[MAX_ANT];
     int cd_miriad_ant[MAX_ANT];
     for (int i = 0; i < cd_nant; i++) {
-      cd_ant_idx[i] = i;
-      cd_miriad_ant[i] = cd->antennaId[i].id + 1;
+      bool found = false;
       for (int j = 0; j < n_ant_rows; j++) {
         if (ant_ids[j] == cd->antennaId[i].id) {
           cd_ant_idx[i] = j;
           cd_miriad_ant[i] = ant_miriad_num[j];
+          found = true;
           break;
         }
+      }
+      if (!found) {
+        char errmsg[2048];
+        snprintf(errmsg, sizeof(errmsg),
+                 "Missing Antenna_%d referenced by ConfigDescription_%d in ASDM dataset '%s' "
+                 "(BDF '%s').",
+                 cd->antennaId[i].id, mrow->configDescriptionId.id,
+                 in_paths[in_idx], mrow->dataUID.entity_uid);
+        bug_c('f', errmsg);
       }
     }
 
@@ -865,9 +890,24 @@ int main(int argc, char *argv[]) {
 
     int bdf_chan_offsets[MAX_BDF_SPW];
     int total_bdf_chan = 0;
+    int ref_cross_npol = -1;
     for (int s = 0; s < bhdr.num_spw && s < MAX_BDF_SPW; s++) {
       bdf_chan_offsets[s] = total_bdf_chan;
       total_bdf_chan += (int)bhdr.spws[s].num_spectral_point;
+      if (bhdr.correlation_mode != CORRELATIONMODE_AUTO_ONLY &&
+          bhdr.spws[s].num_cross_pol > 0) {
+        if (ref_cross_npol < 0) {
+          ref_cross_npol = bhdr.spws[s].num_cross_pol;
+        } else if (bhdr.spws[s].num_cross_pol != ref_cross_npol) {
+          char errmsg[2048];
+          snprintf(errmsg, sizeof(errmsg),
+                   "Heterogeneous cross-polarization product counts across spectral windows "
+                   "(%d vs %d at BDF window %d) in BDF '%s' of ASDM dataset '%s' are not supported.",
+                   ref_cross_npol, bhdr.spws[s].num_cross_pol, s + 1,
+                   mrow->dataUID.entity_uid, in_paths[in_idx]);
+          bug_c('f', errmsg);
+        }
+      }
     }
 
     /* Deduplicate DataDescription entries by spectralWindowId: BIGCAT/atasdm
@@ -1310,17 +1350,23 @@ int main(int argc, char *argv[]) {
             uvputvri_c(tno, "npol", &npol, 1);
             for (int p = 0; p < npol; p++) {
               StokesParameter st = pol_tbl->corrType[p];
+              StokesParameter st_out = st;
               int p_src = p;
               if (swapped) {
                 StokesParameter st_want = swap_cross_hand(st);
+                bool found_swap = false;
                 for (int pk = 0; pk < npol; pk++) {
                   if (pol_tbl->corrType[pk] == st_want) {
                     p_src = pk;
+                    found_swap = true;
                     break;
                   }
                 }
+                if (!found_swap) {
+                  st_out = st_want;
+                }
               }
-              int polcode = stokes_to_miriad_pol(st);
+              int polcode = stokes_to_miriad_pol(st_out);
               uvputvri_c(tno, "pol", &polcode, 1);
 
               int out_ch = 0;
