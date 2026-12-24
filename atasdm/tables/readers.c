@@ -221,6 +221,7 @@ static xmlDocPtr open_table_xml(DataSet *dataset, const char *filename,
   *root_out = xmlDocGetRootElement(doc);
   if (*root_out == NULL) {
     xmlFreeDoc(doc);
+    ASDMLIB_SETERROR(error, ASDMLIB_ERROR_DATASET_TABLE_NOT_FOUND);
     return NULL;
   }
   return doc;
@@ -304,7 +305,7 @@ static void read_station_table(DataSet *ds, asdmlib_err *err) {
 
 static void read_antenna_table(DataSet *ds, asdmlib_err *err) {
   xmlNodePtr root = NULL;
-  xmlDocPtr doc = open_table_xml(ds, "Antenna.xml", false, err, &root);
+  xmlDocPtr doc = open_table_xml(ds, "Antenna.xml", true, err, &root);
   if (doc == NULL) return;
   const char *mk_strs[] = ANTENNAMAKE_STRINGS;
   const char *tp_strs[] = ANTENNATYPE_STRINGS;
@@ -340,7 +341,7 @@ static void read_antenna_table(DataSet *ds, asdmlib_err *err) {
 
 static void read_spectralwindow_table(DataSet *ds, asdmlib_err *err) {
   xmlNodePtr root = NULL;
-  xmlDocPtr doc = open_table_xml(ds, "SpectralWindow.xml", false, err, &root);
+  xmlDocPtr doc = open_table_xml(ds, "SpectralWindow.xml", true, err, &root);
   if (doc == NULL) return;
   const char *bb_strs[] = BASEBANDNAME_STRINGS;
   const char *ns_strs[] = NETSIDEBAND_STRINGS;
@@ -400,7 +401,7 @@ static void read_spectralwindow_table(DataSet *ds, asdmlib_err *err) {
 
 static void read_polarization_table(DataSet *ds, asdmlib_err *err) {
   xmlNodePtr root = NULL;
-  xmlDocPtr doc = open_table_xml(ds, "Polarization.xml", false, err, &root);
+  xmlDocPtr doc = open_table_xml(ds, "Polarization.xml", true, err, &root);
   if (doc == NULL) return;
   const char *st_strs[] = STOKESPARAMETER_STRINGS;
   const char *pt_strs[] = POLARIZATIONTYPE_STRINGS;
@@ -445,7 +446,7 @@ static void read_polarization_table(DataSet *ds, asdmlib_err *err) {
 
 static void read_datadescription_table(DataSet *ds, asdmlib_err *err) {
   xmlNodePtr root = NULL;
-  xmlDocPtr doc = open_table_xml(ds, "DataDescription.xml", false, err, &root);
+  xmlDocPtr doc = open_table_xml(ds, "DataDescription.xml", true, err, &root);
   if (doc == NULL) return;
   for (xmlNodePtr row = root->children; row != NULL; row = row->next) {
     if ((row->type != XML_ELEMENT_NODE) || strcmp((const char *)row->name, "row") != 0) continue;
@@ -475,7 +476,7 @@ static void read_datadescription_table(DataSet *ds, asdmlib_err *err) {
 
 static void read_configdescription_table(DataSet *ds, asdmlib_err *err) {
   xmlNodePtr root = NULL;
-  xmlDocPtr doc = open_table_xml(ds, "ConfigDescription.xml", false, err, &root);
+  xmlDocPtr doc = open_table_xml(ds, "ConfigDescription.xml", true, err, &root);
   if (doc == NULL) return;
   const char *cm_strs[] = CORRELATIONMODE_STRINGS;
   const char *apc_strs[] = ATMPHASECORRECTION_STRINGS;
@@ -550,13 +551,14 @@ static void read_configdescription_table(DataSet *ds, asdmlib_err *err) {
 
 static void read_field_table(DataSet *ds, asdmlib_err *err) {
   xmlNodePtr root = NULL;
-  xmlDocPtr doc = open_table_xml(ds, "Field.xml", false, err, &root);
+  xmlDocPtr doc = open_table_xml(ds, "Field.xml", true, err, &root);
   if (doc == NULL) return;
   const char *dc_strs[] = DIRECTIONREFERENCECODE_STRINGS;
   for (xmlNodePtr row = root->children; row != NULL; row = row->next) {
     if ((row->type != XML_ELEMENT_NODE) || strcmp((const char *)row->name, "row") != 0) continue;
     FieldTable *r = NULL;
     CALLOC(r, 1);
+    r->sourceId = -1;
     for (xmlNodePtr c = row->children; c != NULL; c = c->next) {
       if (c->type != XML_ELEMENT_NODE) continue;
       char *txt = node_text(c);
@@ -755,7 +757,7 @@ static void read_subscan_table(DataSet *ds, asdmlib_err *err) {
 
 static void read_main_table(DataSet *ds, asdmlib_err *err) {
   xmlNodePtr root = NULL;
-  xmlDocPtr doc = open_table_xml(ds, "Main.xml", false, err, &root);
+  xmlDocPtr doc = open_table_xml(ds, "Main.xml", true, err, &root);
   if (doc == NULL) return;
   const char *ts_strs[] = TIMESAMPLING_STRINGS;
   for (xmlNodePtr row = root->children; row != NULL; row = row->next) {
@@ -1014,6 +1016,7 @@ static void read_flag_table(DataSet *ds, asdmlib_err *err) {
   xmlNodePtr root = NULL;
   xmlDocPtr doc = open_table_xml(ds, "Flag.xml", false, err, &root);
   if (doc == NULL) return;
+  const char *pt_strs[] = POLARIZATIONTYPE_STRINGS;
   for (xmlNodePtr row = root->children; row != NULL; row = row->next) {
     if ((row->type != XML_ELEMENT_NODE) || strcmp((const char *)row->name, "row") != 0) continue;
     FlagTable *r = NULL;
@@ -1030,8 +1033,56 @@ static void read_flag_table(DataSet *ds, asdmlib_err *err) {
       else if (strcmp(nm, "antennaId") == 0) {
         AsdmArrayTokens at;
         if (parse_array_tokens(txt, &at) && at.ntokens > 0) {
+          r->numAntenna = at.ntokens;
           CALLOC(r->antennaId, at.ntokens);
           for (int i = 0; i < at.ntokens; i++) r->antennaId[i].id = parse_tag_id(at.tokens[i]);
+          free_array_tokens(&at);
+        }
+      } else if (strcmp(nm, "numPolarizationType") == 0 && txt) {
+        r->numPolarizationType = atoi(txt);
+      } else if (strcmp(nm, "polarizationType") == 0) {
+        AsdmArrayTokens at;
+        if (parse_array_tokens(txt, &at) && at.ntokens > 0) {
+          r->numPolarizationType = at.ntokens;
+          CALLOC(r->polarizationType, at.ntokens);
+          for (int i = 0; i < at.ntokens; i++) {
+            r->polarizationType[i] = parse_enum_str(at.tokens[i], pt_strs, POLARIZATIONTYPE_COUNT, 0);
+          }
+          free_array_tokens(&at);
+        }
+      } else if (strcmp(nm, "numSpectralWindow") == 0 && txt) {
+        r->numSpectralWindow = atoi(txt);
+      } else if (strcmp(nm, "spectralWindowId") == 0) {
+        AsdmArrayTokens at;
+        if (parse_array_tokens(txt, &at) && at.ntokens > 0) {
+          r->numSpectralWindow = at.ntokens;
+          CALLOC(r->spectralWindowId, at.ntokens);
+          for (int i = 0; i < at.ntokens; i++) r->spectralWindowId[i].id = parse_tag_id(at.tokens[i]);
+          free_array_tokens(&at);
+        }
+      } else if (strcmp(nm, "numPairedAntenna") == 0 && txt) {
+        r->numPairedAntenna = atoi(txt);
+      } else if (strcmp(nm, "pairedAntennaId") == 0) {
+        AsdmArrayTokens at;
+        if (parse_array_tokens(txt, &at) && at.ntokens > 0) {
+          r->numPairedAntenna = at.ntokens;
+          CALLOC(r->pairedAntennaId, at.ntokens);
+          for (int i = 0; i < at.ntokens; i++) r->pairedAntennaId[i].id = parse_tag_id(at.tokens[i]);
+          free_array_tokens(&at);
+        }
+      } else if (strcmp(nm, "numChan") == 0 && txt) {
+        r->numChan = atoi(txt);
+      } else if (strcmp(nm, "channel") == 0) {
+        AsdmArrayTokens at;
+        if (parse_array_tokens(txt, &at) && at.ndim == 2 && at.dims[0] > 0 && at.dims[1] >= 3) {
+          r->numChan = at.dims[0];
+          CALLOC(r->channel, at.dims[0]);
+          for (int i = 0; i < at.dims[0]; i++) {
+            CALLOC(r->channel[i], 3);
+            for (int j = 0; j < 3 && (i * at.dims[1] + j) < at.ntokens; j++) {
+              r->channel[i][j] = atoi(at.tokens[i * at.dims[1] + j]);
+            }
+          }
           free_array_tokens(&at);
         }
       }

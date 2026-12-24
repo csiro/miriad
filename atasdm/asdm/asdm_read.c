@@ -40,6 +40,33 @@
 static DataSet **datasets = NULL;
 static int num_datasets = 0;
 
+static void free_all_tables(DataSet *ds) {
+  free_AntennaTable(&ds->asdm.antenna_table_head);
+  free_ConfigDescriptionTable(&ds->asdm.configdescription_table_head);
+  free_CorrelatorModeTable(&ds->asdm.correlatormode_table_head);
+  free_DataDescriptionTable(&ds->asdm.datadescription_table_head);
+  free_ExecBlockTable(&ds->asdm.execblock_table_head);
+  free_FeedTable(&ds->asdm.feed_table_head);
+  free_FieldTable(&ds->asdm.field_table_head);
+  free_FlagTable(&ds->asdm.flag_table_head);
+  free_MainTable(&ds->asdm.main_table_head);
+  free_PolarizationTable(&ds->asdm.polarization_table_head);
+  free_ProcessorTable(&ds->asdm.processor_table_head);
+  free_ReceiverTable(&ds->asdm.receiver_table_head);
+  free_SBSummaryTable(&ds->asdm.sbsummary_table_head);
+  free_ScanTable(&ds->asdm.scan_table_head);
+  free_SourceTable(&ds->asdm.source_table_head);
+  free_SpectralWindowTable(&ds->asdm.spectralwindow_table_head);
+  free_StateTable(&ds->asdm.state_table_head);
+  free_StationTable(&ds->asdm.station_table_head);
+  free_SubscanTable(&ds->asdm.subscan_table_head);
+  free_SwitchCycleTable(&ds->asdm.switchcycle_table_head);
+  ds->asdm.syscal_last_written = NULL;
+  free_SysCal(&ds->asdm.syscal_table_head);
+  free_SysPower(&ds->asdm.syspower_table_head);
+  free_WeatherTable(&ds->asdm.weather_table_head);
+}
+
 int dataset_open_read(const char *dataset_path, asdmlib_err *error) {
   DataSet *ndata = NULL;
   int fd = -1;
@@ -112,6 +139,7 @@ int dataset_open_read(const char *dataset_path, asdmlib_err *error) {
   /* Read all XML tables into ndata */
   read_dataset(ndata, error);
   if ((error != NULL) && (error->errorcode != ASDMLIB_ERROR_NO_ERROR)) {
+    free_all_tables(ndata);
     FREE(ndata);
     return -1;
   }
@@ -155,30 +183,7 @@ void dataset_close(int dataset_fd, asdmlib_err *error) {
     return;
   }
 
-  free_AntennaTable(&datasets[dataset_fd]->asdm.antenna_table_head);
-  free_ConfigDescriptionTable(&datasets[dataset_fd]->asdm.configdescription_table_head);
-  free_CorrelatorModeTable(&datasets[dataset_fd]->asdm.correlatormode_table_head);
-  free_DataDescriptionTable(&datasets[dataset_fd]->asdm.datadescription_table_head);
-  free_ExecBlockTable(&datasets[dataset_fd]->asdm.execblock_table_head);
-  free_FeedTable(&datasets[dataset_fd]->asdm.feed_table_head);
-  free_FieldTable(&datasets[dataset_fd]->asdm.field_table_head);
-  free_FlagTable(&datasets[dataset_fd]->asdm.flag_table_head);
-  free_MainTable(&datasets[dataset_fd]->asdm.main_table_head);
-  free_PolarizationTable(&datasets[dataset_fd]->asdm.polarization_table_head);
-  free_ProcessorTable(&datasets[dataset_fd]->asdm.processor_table_head);
-  free_ReceiverTable(&datasets[dataset_fd]->asdm.receiver_table_head);
-  free_SBSummaryTable(&datasets[dataset_fd]->asdm.sbsummary_table_head);
-  free_ScanTable(&datasets[dataset_fd]->asdm.scan_table_head);
-  free_SourceTable(&datasets[dataset_fd]->asdm.source_table_head);
-  free_SpectralWindowTable(&datasets[dataset_fd]->asdm.spectralwindow_table_head);
-  free_StateTable(&datasets[dataset_fd]->asdm.state_table_head);
-  free_StationTable(&datasets[dataset_fd]->asdm.station_table_head);
-  free_SubscanTable(&datasets[dataset_fd]->asdm.subscan_table_head);
-  free_SwitchCycleTable(&datasets[dataset_fd]->asdm.switchcycle_table_head);
-  datasets[dataset_fd]->asdm.syscal_last_written = NULL;
-  free_SysCal(&datasets[dataset_fd]->asdm.syscal_table_head);
-  free_SysPower(&datasets[dataset_fd]->asdm.syspower_table_head);
-  free_WeatherTable(&datasets[dataset_fd]->asdm.weather_table_head);
+  free_all_tables(datasets[dataset_fd]);
   FREE(datasets[dataset_fd]);
 
   while ((num_datasets > 0) && (datasets[num_datasets - 1] == NULL)) {

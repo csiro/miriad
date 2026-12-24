@@ -464,6 +464,106 @@ static int parse_antenna_number(const char *name, int fallback_id_plus_1) {
   return fallback_id_plus_1;
 }
 
+static void stokes_pol_types(StokesParameter s, PolarizationType *p1,
+                             PolarizationType *p2) {
+  switch (s) {
+    case STOKESPARAMETER_XX: *p1 = POLARIZATIONTYPE_X; *p2 = POLARIZATIONTYPE_X; break;
+    case STOKESPARAMETER_YY: *p1 = POLARIZATIONTYPE_Y; *p2 = POLARIZATIONTYPE_Y; break;
+    case STOKESPARAMETER_XY: *p1 = POLARIZATIONTYPE_X; *p2 = POLARIZATIONTYPE_Y; break;
+    case STOKESPARAMETER_YX: *p1 = POLARIZATIONTYPE_Y; *p2 = POLARIZATIONTYPE_X; break;
+    case STOKESPARAMETER_RR: *p1 = POLARIZATIONTYPE_R; *p2 = POLARIZATIONTYPE_R; break;
+    case STOKESPARAMETER_LL: *p1 = POLARIZATIONTYPE_L; *p2 = POLARIZATIONTYPE_L; break;
+    case STOKESPARAMETER_RL: *p1 = POLARIZATIONTYPE_R; *p2 = POLARIZATIONTYPE_L; break;
+    case STOKESPARAMETER_LR: *p1 = POLARIZATIONTYPE_L; *p2 = POLARIZATIONTYPE_R; break;
+    default:                 *p1 = POLARIZATIONTYPE_BOTH; *p2 = POLARIZATIONTYPE_BOTH; break;
+  }
+}
+
+static StokesParameter swap_cross_hand(StokesParameter s) {
+  switch (s) {
+    case STOKESPARAMETER_XY: return STOKESPARAMETER_YX;
+    case STOKESPARAMETER_YX: return STOKESPARAMETER_XY;
+    case STOKESPARAMETER_RL: return STOKESPARAMETER_LR;
+    case STOKESPARAMETER_LR: return STOKESPARAMETER_RL;
+    default:                 return s;
+  }
+}
+
+static bool xml_flag_matches(const DataSet *ds, ArrayTime mid_time,
+                             int ant1_id, int ant2_id, int sw_id, int chan,
+                             StokesParameter st) {
+  if (ds == NULL || ds->asdm.flag_table_head == NULL) return false;
+  PolarizationType p1 = POLARIZATIONTYPE_BOTH, p2 = POLARIZATIONTYPE_BOTH;
+  stokes_pol_types(st, &p1, &p2);
+
+  for (const FlagTable *ft = ds->asdm.flag_table_head; ft != NULL; ft = ft->next) {
+    if (ft->endTime > 0 && (mid_time < ft->startTime || mid_time > ft->endTime)) {
+      continue;
+    }
+    if (ft->numAntenna > 0 && ft->antennaId != NULL) {
+      bool ant_hit = false;
+      if (ft->numPairedAntenna > 0 && ft->pairedAntennaId != NULL) {
+        for (int i = 0; i < ft->numAntenna && !ant_hit; i++) {
+          int aid = ft->antennaId[i].id;
+          for (int j = 0; j < ft->numPairedAntenna; j++) {
+            int pid = ft->pairedAntennaId[j].id;
+            if ((aid == ant1_id && pid == ant2_id) ||
+                (aid == ant2_id && pid == ant1_id)) {
+              ant_hit = true;
+              break;
+            }
+          }
+        }
+      } else {
+        for (int i = 0; i < ft->numAntenna; i++) {
+          if (ft->antennaId[i].id == ant1_id || ft->antennaId[i].id == ant2_id) {
+            ant_hit = true;
+            break;
+          }
+        }
+      }
+      if (!ant_hit) continue;
+    }
+    if (ft->numPolarizationType > 0 && ft->polarizationType != NULL) {
+      bool pol_hit = false;
+      for (int i = 0; i < ft->numPolarizationType; i++) {
+        PolarizationType fp = ft->polarizationType[i];
+        if (fp == POLARIZATIONTYPE_BOTH || fp == p1 || fp == p2 ||
+            p1 == POLARIZATIONTYPE_BOTH) {
+          pol_hit = true;
+          break;
+        }
+      }
+      if (!pol_hit) continue;
+    }
+    if (ft->numSpectralWindow > 0 && ft->spectralWindowId != NULL) {
+      bool sw_hit = false;
+      for (int i = 0; i < ft->numSpectralWindow; i++) {
+        if (ft->spectralWindowId[i].id == sw_id) {
+          sw_hit = true;
+          break;
+        }
+      }
+      if (!sw_hit) continue;
+    }
+    if (ft->numChan > 0 && ft->channel != NULL) {
+      bool ch_hit = false;
+      for (int i = 0; i < ft->numChan; i++) {
+        if (ft->channel[i] != NULL &&
+            ft->channel[i][0] == sw_id &&
+            chan >= ft->channel[i][1] &&
+            chan <= ft->channel[i][2]) {
+          ch_hit = true;
+          break;
+        }
+      }
+      if (!ch_hit) continue;
+    }
+    return true;
+  }
+  return false;
+}
+
 typedef struct {
   int bdf_sw;
   int sw_id;
@@ -472,6 +572,7 @@ typedef struct {
   double start_hz;
   double step_hz;
   double ref_hz;
+  double scale_factor;
   BasebandName baseband;
   bool is_zoom;
 } SelectedSpwSlice;
@@ -776,19 +877,69 @@ int main(int argc, char *argv[]) {
 
     for (int d = 0; d < cd->numDataDescription && n_slices < MAX_BDF_SPW; d++) {
       DataDescriptionTable *dd = find_datadesc(ds, cd->dataDescriptionId[d].id);
-      if (dd == NULL || dd->dataDescriptionType != DATADESCRIPTION_TYPE_POLARIZATION) continue;
+      if (dd == NULL) {
+        char errmsg[2048];
+        snprintf(errmsg, sizeof(errmsg),
+                 "Missing DataDescription_%d referenced in ASDM dataset '%s' (BDF '%s').",
+                 cd->dataDescriptionId[d].id, in_paths[in_idx],
+                 mrow->dataUID.entity_uid);
+        bug_c('f', errmsg);
+      }
+      if (dd->dataDescriptionType != DATADESCRIPTION_TYPE_POLARIZATION) continue;
       SpectralWindowTable *sw = find_spw(ds, dd->spectralWindowId.id);
-      if (sw == NULL) continue;
-      if (pol_tbl == NULL) pol_tbl = find_pol(ds, dd->polarizationId.id);
+      if (sw == NULL) {
+        char errmsg[2048];
+        snprintf(errmsg, sizeof(errmsg),
+                 "Missing SpectralWindow_%d referenced in ASDM dataset '%s' (BDF '%s').",
+                 dd->spectralWindowId.id, in_paths[in_idx],
+                 mrow->dataUID.entity_uid);
+        bug_c('f', errmsg);
+      }
+      PolarizationTable *dd_pol = find_pol(ds, dd->polarizationId.id);
+      if (dd_pol == NULL) {
+        char errmsg[2048];
+        snprintf(errmsg, sizeof(errmsg),
+                 "Missing Polarization_%d referenced in ASDM dataset '%s' (BDF '%s').",
+                 dd->polarizationId.id, in_paths[in_idx],
+                 mrow->dataUID.entity_uid);
+        bug_c('f', errmsg);
+      }
 
       bool is_zoom = (strstr(sw->name, "zoom") != NULL || strstr(sw->name, "ZOOM") != NULL);
       if (nozoom && is_zoom) continue;
       if (!spw_selected(d + 1, sel_mask, has_sel)) continue;
 
+      if (pol_tbl == NULL) {
+        pol_tbl = dd_pol;
+      } else if (pol_tbl->polarizationId.id != dd_pol->polarizationId.id) {
+        bool same_pol = (pol_tbl->numCorr == dd_pol->numCorr);
+        for (int pk = 0; same_pol && pk < pol_tbl->numCorr; pk++) {
+          if (pol_tbl->corrType[pk] != dd_pol->corrType[pk]) same_pol = false;
+        }
+        if (!same_pol) {
+          char errmsg[2048];
+          snprintf(errmsg, sizeof(errmsg),
+                   "Selected spectral window %d (Polarization_%d) has different polarizations "
+                   "than earlier selected window (Polarization_%d) in ASDM dataset '%s'.",
+                   d + 1, dd_pol->polarizationId.id, pol_tbl->polarizationId.id,
+                   in_paths[in_idx]);
+          bug_c('f', errmsg);
+        }
+      }
+
       int nc = (int)sw->numChan;
       double step_hz = sw->chanFreqStep;
-      if (step_hz == 0.0 && sw->numChan > 1) {
-        step_hz = sw->totBandwidth / (double)(sw->numChan - 1);
+      if (step_hz == 0.0 && sw->chanFreqArray != NULL && sw->numChan > 1) {
+        step_hz = sw->chanFreqArray[1] - sw->chanFreqArray[0];
+      }
+      if (step_hz == 0.0) {
+        step_hz = sw->chanWidth;
+      }
+      if (step_hz == 0.0 && sw->chanWidthArray != NULL) {
+        step_hz = sw->chanWidthArray[0];
+      }
+      if (step_hz == 0.0 && sw->numChan > 0) {
+        step_hz = sw->totBandwidth / (double)sw->numChan;
       }
       double start_hz = (sw->chanFreqArray != NULL) ? sw->chanFreqArray[0] : sw->chanFreqStart;
       if (start_hz == 0.0) start_hz = sw->refFreq;
@@ -820,6 +971,7 @@ int main(int argc, char *argv[]) {
       slices[n_slices].start_hz = start_hz;
       slices[n_slices].step_hz = step_hz;
       slices[n_slices].ref_hz = sw->refFreq;
+      slices[n_slices].scale_factor = bhdr.spws[d].scale_factor;
       slices[n_slices].baseband = sw->basebandName;
       slices[n_slices].is_zoom = is_zoom;
       n_slices++;
@@ -900,13 +1052,21 @@ int main(int argc, char *argv[]) {
 
     /* Field & Source coordinates */
     FieldTable *fld = find_field(ds, mrow->fieldId.id);
-    SourceTable *src = (fld != NULL) ? find_source(ds, fld->sourceId) : NULL;
+    if (fld == NULL) {
+      char errmsg[2048];
+      snprintf(errmsg, sizeof(errmsg),
+               "Missing Field_%d referenced in ASDM dataset '%s' (BDF '%s').",
+               mrow->fieldId.id, in_paths[in_idx],
+               mrow->dataUID.entity_uid);
+      bug_c('f', errmsg);
+    }
+    SourceTable *src = (fld->sourceId >= 0) ? find_source(ds, fld->sourceId) : NULL;
     const char *src_name = (src && src->sourceName[0]) ? src->sourceName
-                           : (fld && fld->fieldName[0] ? fld->fieldName : "UNKNOWN");
+                           : (fld->fieldName[0] ? fld->fieldName : "UNKNOWN");
     const char *calcode = (src && src->code[0]) ? src->code
-                          : (fld && fld->code[0] ? fld->code : "");
+                          : (fld->code[0] ? fld->code : "");
     double ra_rad = 0.0, dec_rad = 0.0;
-    if (fld && fld->phaseDir && fld->phaseDir[0]) {
+    if (fld->phaseDir && fld->phaseDir[0]) {
       ra_rad = fld->phaseDir[0][0];
       dec_rad = fld->phaseDir[0][1];
     } else if (src) {
@@ -962,8 +1122,10 @@ int main(int argc, char *argv[]) {
     int *flg_buf = (int *)malloc((size_t)total_chan * sizeof(int));
 
     BdfIntegration integ;
+    int n_integ = 0;
     asdm_init_error(&err);
     while (bdf_reader_next_integration(br, &integ, &err)) {
+      n_integ++;
       double mjd = (double)integ.mid_time / 86400.0e9;
       double jd = mjd + 2400000.5;
       float inttime = (float)((double)integ.interval_ns * 1e-9);
@@ -1086,6 +1248,11 @@ int main(int argc, char *argv[]) {
             int bl = (i2 * (i2 - 1)) / 2 + i1;
             int a1 = cd_ant_idx[i1];
             int a2 = cd_ant_idx[i2];
+            int m1 = cd_miriad_ant[i1];
+            int m2 = cd_miriad_ant[i2];
+            int id1 = cd->antennaId[i1].id;
+            int id2 = cd->antennaId[i2].id;
+            bool swapped = (m1 > m2);
             double bx = ant_xyz[a1][0] - ant_xyz[a2][0];
             double by = ant_xyz[a1][1] - ant_xyz[a2][1];
             double bz = ant_xyz[a1][2] - ant_xyz[a2][2];
@@ -1094,12 +1261,28 @@ int main(int argc, char *argv[]) {
             preamble[0] = ns_per_m * (bx * sha + by * cha);
             preamble[1] = ns_per_m * (-bx * sdec * cha + by * sdec * sha + bz * cdec);
             preamble[2] = ns_per_m * (bx * cdec * cha - by * cdec * sha + bz * sdec);
+            if (swapped) {
+              preamble[0] = -preamble[0];
+              preamble[1] = -preamble[1];
+              preamble[2] = -preamble[2];
+              int tmp_m = m1; m1 = m2; m2 = tmp_m;
+            }
             preamble[3] = jd;
-            preamble[4] = (double)(256 * cd_miriad_ant[i1] + cd_miriad_ant[i2]);
+            preamble[4] = (double)(256 * m1 + m2);
 
             uvputvri_c(tno, "npol", &npol, 1);
             for (int p = 0; p < npol; p++) {
               StokesParameter st = pol_tbl->corrType[p];
+              int p_src = p;
+              if (swapped) {
+                StokesParameter st_want = swap_cross_hand(st);
+                for (int pk = 0; pk < npol; pk++) {
+                  if (pol_tbl->corrType[pk] == st_want) {
+                    p_src = pk;
+                    break;
+                  }
+                }
+              }
               int polcode = stokes_to_miriad_pol(st);
               uvputvri_c(tno, "pol", &polcode, 1);
 
@@ -1107,16 +1290,23 @@ int main(int argc, char *argv[]) {
               for (int w = 0; w < nspect; w++) {
                 for (int si = 0; si < wins[w].n_slices; si++) {
                   SelectedSpwSlice *sl = &slices[wins[w].slice_idx[si]];
+                  double inv_scale = 1.0;
+                  if (bhdr.cross_data_type != CROSSDATATYPES_FLOAT &&
+                      isfinite(sl->scale_factor) && sl->scale_factor != 0.0) {
+                    inv_scale = 1.0 / sl->scale_factor;
+                  }
                   for (int ch = 0; ch < sl->nchan; ch++, out_ch++) {
                     int flat_ch = sl->chan_offset_in_bdf + ch;
                     size_t eidx = bdf_flat_index(
                         bhdr.axes_cross, bhdr.num_axes_cross,
                         n_bl, bdf_num_spw, total_bdf_chan, npol,
-                        bl, sl->bdf_sw, flat_ch, p);
+                        bl, sl->bdf_sw, flat_ch, p_src);
                     int good = 1;
                     if ((2 * eidx + 1) < integ.cross_num_floats) {
-                      vis_buf[2 * out_ch]     = integ.cross_data[2 * eidx];
-                      vis_buf[2 * out_ch + 1] = integ.cross_data[2 * eidx + 1];
+                      float re = (float)((double)integ.cross_data[2 * eidx] * inv_scale);
+                      float im = (float)((double)integ.cross_data[2 * eidx + 1] * inv_scale);
+                      vis_buf[2 * out_ch]     = re;
+                      vis_buf[2 * out_ch + 1] = swapped ? -im : im;
                     } else {
                       vis_buf[2 * out_ch] = 0.0f;
                       vis_buf[2 * out_ch + 1] = 0.0f;
@@ -1130,9 +1320,9 @@ int main(int argc, char *argv[]) {
                         int fp1 = 0, fp2 = 0;
                         if (flg_has_pol) {
                           if (flg_cross_npol == 2 && npol == 4) {
-                            stokes_receptors(st, &fp1, &fp2);
+                            stokes_receptors(pol_tbl->corrType[p_src], &fp1, &fp2);
                           } else {
-                            fp1 = fp2 = (p < flg_cross_npol) ? p : 0;
+                            fp1 = fp2 = (p_src < flg_cross_npol) ? p_src : 0;
                           }
                         }
                         size_t fidx1 = bdf_flat_index(
@@ -1151,9 +1341,9 @@ int main(int argc, char *argv[]) {
                         int r1 = 0, r2 = 0;
                         if (flg_has_pol) {
                           if (flg_ant_npol == 2) {
-                            stokes_receptors(st, &r1, &r2);
+                            stokes_receptors(pol_tbl->corrType[p_src], &r1, &r2);
                           } else {
-                            r1 = r2 = (p < flg_ant_npol) ? p : 0;
+                            r1 = r2 = (p_src < flg_ant_npol) ? p_src : 0;
                           }
                         }
                         size_t fidx1 = bdf_flat_index(
@@ -1169,6 +1359,10 @@ int main(int argc, char *argv[]) {
                           good = 0;
                         }
                       }
+                    }
+                    if (good && xml_flag_matches(ds, integ.mid_time, id1, id2,
+                                                 sl->sw_id, ch, st)) {
+                      good = 0;
                     }
                     /* Guard against NaN/Inf visibilities */
                     if (!isfinite(vis_buf[2 * out_ch]) || !isfinite(vis_buf[2 * out_ch + 1])) {
@@ -1255,6 +1449,12 @@ int main(int argc, char *argv[]) {
                       }
                     }
                   }
+                  if (good && xml_flag_matches(ds, integ.mid_time,
+                                               cd->antennaId[a].id,
+                                               cd->antennaId[a].id,
+                                               sl->sw_id, ch, st)) {
+                    good = 0;
+                  }
                   flg_buf[out_ch] = good;
                 }
               }
@@ -1274,6 +1474,22 @@ int main(int argc, char *argv[]) {
                "Failed reading BDF '%s' in ASDM dataset '%s': %s.",
                mrow->dataUID.entity_uid, in_paths[in_idx],
                asdm_error_string(&err));
+      bug_c('f', errmsg);
+    }
+    if (n_integ == 0) {
+      char errmsg[2048];
+      snprintf(errmsg, sizeof(errmsg),
+               "BDF '%s' in ASDM dataset '%s' contained zero integrations.",
+               mrow->dataUID.entity_uid, in_paths[in_idx]);
+      bug_c('f', errmsg);
+    }
+    if (mrow->numIntegration > 0 && n_integ < mrow->numIntegration) {
+      char errmsg[2048];
+      snprintf(errmsg, sizeof(errmsg),
+               "BDF '%s' in ASDM dataset '%s' contained %d integration(s), "
+               "fewer than Main.xml numIntegration=%d.",
+               mrow->dataUID.entity_uid, in_paths[in_idx],
+               n_integ, mrow->numIntegration);
       bug_c('f', errmsg);
     }
 
