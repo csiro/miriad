@@ -306,6 +306,35 @@ foreach(filename ${PROG_SOURCES})
     list(APPEND DOC_FILES ${doc_output})
 endforeach()
 
+# C-based tasks (e.g. asdmlod linking atasdm)
+if(TARGET atasdm)
+    set(c_progname asdmlod)
+    list(APPEND MIRIAD_TASKS ${c_progname})
+    add_executable(${c_progname} ${CMAKE_CURRENT_SOURCE_DIR}/${c_progname}.c)
+    add_dependencies(${c_progname} prog_preprocessing)
+    target_include_directories(${c_progname} PRIVATE
+        ${CMAKE_BINARY_DIR}/inc
+        ${CMAKE_BINARY_DIR}/inc/prog
+        ${CMAKE_BINARY_DIR}/inc/subs
+    )
+    target_link_libraries(${c_progname} PRIVATE
+        mir linpack pgplot rpfits wcslib atasdm
+        ${READLINE_LIB}
+        ${X11_LIBRARIES}
+        ${PNG_LIB}
+        m
+    )
+    set(doc_output ${CMAKE_BINARY_DIR}/doc/${c_progname}.doc)
+    add_custom_command(
+        OUTPUT ${doc_output}
+        COMMAND ${CMAKE_COMMAND} -E make_directory ${CMAKE_BINARY_DIR}/doc
+        COMMAND $<TARGET_FILE:doc> -f ${CMAKE_CURRENT_SOURCE_DIR}/${c_progname}.c > ${doc_output}
+        DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/${c_progname}.c doc
+        COMMENT "Extracting documentation from ${c_progname}.c"
+    )
+    list(APPEND DOC_FILES ${doc_output})
+endif()
+
 add_custom_target(prog_docs ALL DEPENDS ${DOC_FILES})
 
 install(TARGETS ${MIRIAD_TASKS} RUNTIME DESTINATION bin)

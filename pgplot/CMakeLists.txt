@@ -19,8 +19,12 @@ if(CMAKE_VERSION VERSION_GREATER_EQUAL 3.24)
 endif()
 
 ExternalProject_Add(pgplot_ext
-  URL https://sites.astro.caltech.edu/~tjp/pgplot/macos/pgplot531.tar.gz
-  URL_HASH SHA256=4bcb09a03b19ebfe30e79435a54e641478099e674f4df8a289fdbde3a827f7bf
+  DOWNLOAD_COMMAND
+    ${CMAKE_COMMAND}
+    -DSRC_DIR=${PGPLOT_SRC_DIR}
+    -DARCHIVE=${PGPLOT_PREFIX}/src/pgplot531.tar.gz
+    -DPATCH_FILE=${CMAKE_SOURCE_DIR}/patches/pgplot531.patch
+    -P ${CMAKE_CURRENT_SOURCE_DIR}/download_pgplot.cmake
   PREFIX ${PGPLOT_PREFIX}
   SOURCE_SUBDIR .
   CONFIGURE_COMMAND
@@ -29,7 +33,7 @@ ExternalProject_Add(pgplot_ext
   BUILD_COMMAND make -j1
   INSTALL_COMMAND ""
   BUILD_IN_SOURCE 1
-  PATCH_COMMAND patch -p1 < ${CMAKE_SOURCE_DIR}/patches/pgplot531.patch
+  PATCH_COMMAND ""
   ${PGPLOT_EXTRA_ARGS}
 )
 

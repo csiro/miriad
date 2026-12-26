@@ -94,6 +94,20 @@ find_library(READLINE_LIB NAMES readline REQUIRED)
 #find_library(RPFITS_LIB rpfits REQUIRED)
 #find_library(WCS_LIB wcs REQUIRED)
 
+# ASDM support for asdmlod: use external ATASDM_DIR if provided, otherwise use bundled reader subset
+set(ATASDM_DIR "" CACHE PATH "Optional path to external atasdm library (uses bundled reader if unset)")
+if(ATASDM_DIR)
+  if(EXISTS "${ATASDM_DIR}/CMakeLists.txt")
+    message(STATUS "Using external atasdm at ${ATASDM_DIR} - enabling asdmlod")
+    add_subdirectory("${ATASDM_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/atasdm" EXCLUDE_FROM_ALL)
+  else()
+    message(FATAL_ERROR "Specified ATASDM_DIR (${ATASDM_DIR}) does not contain CMakeLists.txt")
+  endif()
+else()
+  message(STATUS "Using bundled atasdm reader subset - enabling asdmlod")
+  add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/atasdm" EXCLUDE_FROM_ALL)
+endif()
+
 # Subdirectories
 add_subdirectory(inc)
 add_subdirectory(inc/prog)
